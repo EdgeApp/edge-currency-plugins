@@ -424,9 +424,7 @@ export async function makeUtxoEngine(
         blockHeight: 0,
         currencyCode: currencyInfo.currencyCode,
         date: unixTime(),
-        feeRateUsed: {
-          satPerVByte: newFeeRate
-        },
+        feeRateUsed: makeFeeRateUsed(newFeeRate),
         isSend: true,
         nativeAmount,
         networkFee,
@@ -786,9 +784,7 @@ export async function makeUtxoEngine(
         blockHeight: 0,
         currencyCode: currencyInfo.currencyCode,
         date: unixTime(),
-        feeRateUsed: {
-          satPerVByte: feeRate
-        },
+        feeRateUsed: makeFeeRateUsed(feeRate),
         isSend: true,
         memos,
         nativeAmount,
@@ -1119,3 +1115,14 @@ export async function makeUtxoEngine(
 
   return engine
 }
+
+/**
+ * Reports a fee rate under the custom fee template's key, so callers can
+ * pass it back as `customNetworkFee`, and under the key older readers use.
+ */
+const makeFeeRateUsed = (
+  feeRate: number
+): { satPerByte: string; satPerVByte: number } => ({
+  satPerByte: String(feeRate),
+  satPerVByte: feeRate
+})
