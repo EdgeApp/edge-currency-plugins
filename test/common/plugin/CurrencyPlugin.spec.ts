@@ -1,4 +1,5 @@
 import { assert } from 'chai'
+import { makeMemoryDisklet } from 'disklet'
 import {
   EdgeCorePlugin,
   EdgeCorePluginOptions,
@@ -10,8 +11,56 @@ import { before, describe, it } from 'mocha'
 
 import edgeCorePlugins from '../../../src/index'
 import { testLog } from '../../util/testLog'
-import { makeFakeNativeIo } from '../../utils'
+import {
+  makeFakeNativeIo,
+  makeMemoryPluginStore,
+  makeRecordingLog
+} from '../../utils'
 import { fixtures } from './CurrencyPlugin.fixtures/index'
+
+describe('old plugin files', function () {
+  const FILES = ['serverCache.json', 'fees.json']
+  const factory = edgeCorePlugins.bitcoin
+  if (typeof factory !== 'function') throw new Error('Missing bitcoin')
+
+  const loadTools = async (
+    opts: Pick<EdgeCorePluginOptions, 'log' | 'pluginDisklet'>
+  ): Promise<void> => {
+    const plugin = factory({
+      initOptions: {},
+      infoPayload: {},
+      io: makeFakeIo(),
+      nativeIo: makeFakeNativeIo(),
+      pluginDatabase: makeMemoryPluginStore(),
+      ...opts
+    }) as EdgeCurrencyPlugin
+    await plugin.makeCurrencyTools()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+
+  it('are deleted, and only them', async function () {
+    const pluginDisklet = makeMemoryDisklet()
+    for (const path of [...FILES, 'other.json']) {
+      await pluginDisklet.setText(path, '{}')
+    }
+    await loadTools({ log: testLog, pluginDisklet })
+    assert.deepEqual(Object.keys(await pluginDisklet.list()), ['other.json'])
+  })
+
+  it('do not stop the plugin when they cannot be deleted', async function () {
+    const { log, lines } = makeRecordingLog()
+    await loadTools({
+      log,
+      pluginDisklet: {
+        ...makeMemoryDisklet(),
+        delete: async () => await Promise.reject(new Error('EIO'))
+      }
+    })
+    const errors = lines.filter(line => line.level === 'error')
+    assert.equal(errors.length, 1)
+    assert.include(errors[0].text, 'cannot delete the old plugin files')
+  })
+})
 
 describe('currencyPlugins.spec', () => {
   for (const fixture of fixtures) {
@@ -32,6 +81,7 @@ describe('currencyPlugins.spec', () => {
       },
       log: testLog,
       nativeIo,
+      pluginDatabase: makeMemoryPluginStore(),
       pluginDisklet: fakeIo.disklet
     }
     const factory = edgeCorePlugins[fixture.pluginId]

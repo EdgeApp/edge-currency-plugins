@@ -1,13 +1,18 @@
 import { Disklet, makeMemoryDisklet } from 'disklet'
+import { makeMemoryTxDatabase } from 'edge-core-js'
 import {
   EdgeFetchFunction,
   EdgeFetchHeaders,
   EdgeFetchOptions,
   EdgeIo,
-  EdgeLog
+  EdgeLog,
+  EdgePluginStore,
+  EdgeTableSpec,
+  EdgeTxDatabase
 } from 'edge-core-js/types'
 
 import { PluginInfo } from '../src/common/plugin/types'
+import { dataLayerTables } from '../src/common/utxobased/db/DataLayer'
 import { EdgeCurrencyPluginNativeIo } from '../src/react-native'
 
 export const makeFakePluginInfo = (): PluginInfo => {
@@ -112,6 +117,68 @@ export const makeRecordingLog = (): {
   })
   return { log, lines }
 }
+
+/** An in-memory wallet database with the engine's tables defined on it. */
+export const makeWalletTables = async (opts: {
+  walletId: string
+  pluginId: string
+}): Promise<EdgeTxDatabase> => {
+  const txDatabase = await makeMemoryTxDatabase(opts)
+  await txDatabase.defineTables(dataLayerTables)
+  return txDatabase
+}
+
+/**
+ * An in-memory `EdgePluginStore`, the shape the core hands a plugin as
+ * `pluginDatabase`, over the core's own memory database.
+ *
+ * The plugin options are built synchronously, and a memory database opens
+ * asynchronously, so every call waits for it.
+ */
+export const makeMemoryPluginStore = (): EdgePluginStore & {
+  database: Promise<EdgeTxDatabase>
+} => {
+  const database = makeMemoryTxDatabase({
+    walletId: Buffer.alloc(32, 0x22).toString('base64'),
+    pluginId: 'plugin'
+  })
+  const out: EdgePluginStore & { database: Promise<EdgeTxDatabase> } = {
+    database,
+    async defineTables(spec: EdgeTableSpec) {
+      const db = await database
+      await db.defineTables(spec)
+      for (const table of Object.keys(spec.tables)) out[table] = db[table]
+    },
+    getRows: async requests => await (await database).getRows(requests),
+    putRows: async writes => await (await database).putRows(writes),
+    putRowsIfAbsent: async writes =>
+      await (await database).putRowsIfAbsent(writes),
+    removeRows: async removals => await (await database).removeRows(removals),
+    findRows: async (table, query) =>
+      await (await database).findRows(table, query),
+    batchWrite: async ops => await (await database).batchWrite(ops),
+    runSql: async (strings, ...values) =>
+      await (await database).runSql(strings, ...values)
+  }
+  return out
+}
+
+/**
+ * A disklet that refuses writes, the way the core's `legacyDisklet` does:
+ * an engine may read and delete its old files, never write one.
+ */
+export const makeReadOnlyDisklet = (disklet: Disklet): Disklet => ({
+  delete: async path => await disklet.delete(path),
+  getData: async path => await disklet.getData(path),
+  getText: async path => await disklet.getText(path),
+  list: async path => await disklet.list(path),
+  setData: async () => {
+    throw new Error("The wallet's local storage is read-only")
+  },
+  setText: async () => {
+    throw new Error("The wallet's local storage is read-only")
+  }
+})
 
 interface FakeIoConfig {
   disklet?: Disklet

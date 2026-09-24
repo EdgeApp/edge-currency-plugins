@@ -1,7 +1,7 @@
 import { add } from 'biggystring'
 import { EdgeLog, EdgeTxDatabase } from 'edge-core-js/types'
 
-import { dataLayerTables, WALLET_META_KEY } from '../utxobased/db/DataLayer'
+import { WALLET_META_KEY } from '../utxobased/db/DataLayer'
 import AwaitLock from '../utxobased/engine/await-lock'
 import { EngineEmitter, EngineEvent } from './EngineEmitter'
 import { asLocalWalletMetadata, LocalWalletMetadata } from './types'
@@ -9,13 +9,8 @@ import { removeItem } from './utils'
 
 interface MetadataConfig {
   /**
-   * The wallet's own storage.
-   *
-   * This used to be a JSON file in `walletLocalDisklet`, which is the last
-   * thing the engine kept there. It is still one document, and still rewritten
-   * whole on every address balance change -- splitting `addressBalances` into
-   * rows is a behavioural change, not a storage one, and belongs in its own
-   * commit.
+   * The wallet's own storage, with `dataLayerTables` already defined on it.
+   * The metadata is one row, rewritten whole on every change.
    */
   txDatabase: EdgeTxDatabase
   emitter: EngineEmitter
@@ -31,17 +26,28 @@ export const makeMetadata = async (
   config: MetadataConfig
 ): Promise<Metadata> => {
   const { txDatabase: db, emitter, log } = config
-  await db.defineTables(dataLayerTables)
+
+  // Every change to the cache is followed by a write of the whole row, so two
+  // changes at once could store the older one last:
   const lock = new AwaitLock()
+  const withLock = async <T>(work: () => Promise<T>): Promise<T> => {
+    await lock.acquireAsync()
+    try {
+      return await work()
+    } finally {
+      lock.release()
+    }
+  }
 
   const instance: Metadata = {
     get state() {
       return cache
     },
     clear: async () => {
-      await db.removeRows([{ table: 'meta', keys: [WALLET_META_KEY] }])
-      const cleanCache = await resetMetadata()
-      Object.assign(cache, cleanCache)
+      await withLock(async () => {
+        const cleanCache = await resetMetadata()
+        Object.assign(cache, cleanCache)
+      })
     }
   }
 
@@ -65,8 +71,7 @@ export const makeMetadata = async (
       currencyCode: string,
       addressBalanceChanges: Array<{ scriptPubkey: string; balance: string }>
     ) => {
-      await lock.acquireAsync()
-      try {
+      await withLock(async () => {
         addressBalanceChanges.forEach(({ scriptPubkey, balance }) => {
           if (balance === '0') {
             removeItem(cache.addressBalances, scriptPubkey)
@@ -76,33 +81,36 @@ export const makeMetadata = async (
         })
 
         await updateWalletBalance(currencyCode)
-      } catch (err) {
-        log.error(err)
-      } finally {
-        lock.release()
-      }
+      }).catch((error: unknown) => {
+        log.error('Metadata: cannot save the balance', error)
+      })
     }
   )
 
   emitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
     async (_uri: string, height: number) => {
-      if (height > cache.lastSeenBlockHeight) {
+      await withLock(async () => {
+        if (height <= cache.lastSeenBlockHeight) return
         cache.lastSeenBlockHeight = height
         await setMetadata(cache)
-      }
+      }).catch((error: unknown) => {
+        log.error('Metadata: cannot save the block height', error)
+      })
     }
   )
 
   const fetchMetadata = async (): Promise<LocalWalletMetadata> => {
+    // A failed read rejects, and the next start tries again. Only a row that
+    // is absent or damaged starts over from zero:
+    const [result] = await db.getRows([
+      { table: 'meta', keys: [WALLET_META_KEY] }
+    ])
+    if (result.rows[0] == null) return await resetMetadata()
     try {
-      const [result] = await db.getRows([
-        { table: 'meta', keys: [WALLET_META_KEY] }
-      ])
-      if (result.rows[0] == null) return await resetMetadata()
       return asLocalWalletMetadata(result.rows[0])
-    } catch (err) {
-      log.error(err)
+    } catch (error: unknown) {
+      log.error('Metadata: the stored row is damaged', error)
       return await resetMetadata()
     }
   }
