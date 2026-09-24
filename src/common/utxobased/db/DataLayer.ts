@@ -1,13 +1,18 @@
 import * as bs from 'biggystring'
 import {
+  EdgeBatchWrite,
   EdgeGetTransactionsOptions,
+  EdgeLog,
+  EdgeTableRows,
   EdgeTableSpec,
   EdgeTx,
-  EdgeTxDatabase
+  EdgeTxDatabase,
+  EdgeTxPatch
 } from 'edge-core-js/types'
 
 import { unixTime } from '../../../util/unixTime'
-import { AddressPath, ChangePath } from '../../plugin/types'
+import { AddressPath, ChangePath, CurrencyFormat } from '../../plugin/types'
+import AwaitLock from '../engine/await-lock'
 import {
   AddressData,
   TransactionData,
@@ -17,8 +22,12 @@ import {
 } from './types'
 
 interface DataLayerConfig {
-  /** This wallet's storage, from `EdgeCurrencyEngineOptions`. */
+  /**
+   * This wallet's storage, from `EdgeCurrencyEngineOptions`, with
+   * `dataLayerTables` already defined on it.
+   */
   txDatabase: EdgeTxDatabase
+  log: EdgeLog
   walletId: string
   pluginId: string
 }
@@ -28,6 +37,7 @@ interface DataLayerConfig {
 interface SaveTransactionArgs {
   tx: TransactionData
   scriptPubkeys?: string[]
+  known?: KnownTxFields
 }
 
 interface FetchTransactionArgs {
@@ -55,40 +65,29 @@ interface DumpDataReturn {
 /**
  * The tables this engine owns.
  *
- * Three replace eight baselets. Two hold what the plugin owns outright --
- * addresses and UTXOs -- and the third holds the part of a transaction the
- * core has no concept of.
+ * Addresses and UTXOs are the plugin's outright. `txDetail` holds the part of
+ * a transaction the core has no concept of, and `meta` holds the wallet's own
+ * state. Heights and dates are predicates on the core's transaction index.
  *
- * The five index baselets disappear. `txIdsByBlockHeight` and `txIdsByDate`
- * become predicates on the core's own index; `lastUsedByFormatPath` becomes
- * an ordered read of `byUsed`; and `utxoIdsByScriptPubkey` and
- * `scriptPubkeyByPath` become declared indexes rather than hand-maintained
- * inverted tables that a half-finished write could leave inconsistent.
+ * A wallet has one table declaration. The engine defines it once, before
+ * anything reads the database.
  */
 export const dataLayerTables: EdgeTableSpec = {
-  version: 2,
+  version: 4,
   tables: {
-    /*
-     * The wallet's own state: its balance and the last block height it saw.
-     *
-     * Declared here rather than wherever it is used, because a wallet has one
-     * table declaration -- a second `defineTables` with a different set would
-     * drop the tables this one made.
-     */
+    // The wallet's balance, the last block height it saw, and the state of
+    // the baselet import:
     meta: { key: ['id'] },
 
     address: {
       key: ['scriptPubkey'],
       indexes: {
-        // Two addresses at one derivation path is the corruption
-        // `saveAddress` used to check for by hand. Here the database refuses
-        // it.
+        // The database refuses two addresses at one derivation path:
         byPath: {
           paths: ['$.path.format', '$.path.changeIndex', '$.path.addressIndex'],
           unique: true
         },
-        // The highest used index for a change path, read in order rather than
-        // kept as a running maximum some other write has to remember.
+        // Finds the highest used index for a change path:
         byUsed: {
           paths: [
             '$.path.format',
@@ -107,8 +106,10 @@ export const dataLayerTables: EdgeTableSpec = {
   }
 }
 
-/** The single row `meta` holds. */
+/** The `meta` row holding the wallet's balance and height. */
 export const WALLET_META_KEY = 'wallet'
+
+const MAX_LOGGED_TXIDS = 10
 
 /**
  * The UTXO-specific half of a transaction.
@@ -118,7 +119,7 @@ export const WALLET_META_KEY = 'wallet'
  * detail the core deliberately does not model, so they live here under the
  * same txid. Reading a transaction joins the two back together.
  */
-interface TxDetail {
+export interface TxDetail {
   txid: string
   hex: string
   fees: string
@@ -128,8 +129,96 @@ interface TxDetail {
   ourOuts: string[]
 }
 
+/** The fields of an `EdgeTx` that come straight from the chain. */
+export type ChainTxFields = Pick<
+  EdgeTx,
+  | 'blockHeight'
+  | 'chainStatus'
+  | 'date'
+  | 'isSend'
+  | 'nativeAmounts'
+  | 'networkFees'
+  | 'signedTx'
+  | 'txid'
+>
+
 /** The chain's own asset, which `EdgeTokenId` spells `null`. */
 const CHAIN = null
+
+/**
+ * What a caller knows about a transaction beyond its chain data. A field left
+ * out is one the caller does not know.
+ */
+export type KnownTxFields = Partial<
+  Pick<EdgeTx, 'feeRateUsed' | 'memos' | 'ourReceiveAddresses'>
+>
+
+/**
+ * The two halves a transaction is stored as: the part of an `EdgeTx` this
+ * plugin knows, and the chain detail it keeps beside it.
+ */
+export const splitTransactionRows = (
+  tx: TransactionData
+): { patch: ChainTxFields; detail: TxDetail } => ({
+  patch: {
+    txid: tx.txid,
+    date: new Date(tx.date * 1000).toISOString(),
+    blockHeight: tx.blockHeight,
+    isSend: bs.lt(tx.ourAmount, '0'),
+    nativeAmounts: new Map([[CHAIN, tx.ourAmount]]),
+    networkFees: new Map([[CHAIN, tx.fees]]),
+    signedTx: tx.hex,
+    // A final answer the height does not show, such as a Dash InstantSend
+    // lock on a transaction no block holds yet:
+    chainStatus:
+      tx.confirmations === 'confirmed' || tx.confirmations === 'dropped'
+        ? tx.confirmations
+        : undefined
+  },
+  detail: {
+    txid: tx.txid,
+    hex: tx.hex,
+    fees: tx.fees,
+    inputs: tx.inputs,
+    outputs: tx.outputs,
+    ourIns: tx.ourIns,
+    ourOuts: tx.ourOuts
+  }
+})
+
+/** A complete transaction, for one the database does not hold yet. */
+export const makeEdgeTx = (
+  patch: ChainTxFields,
+  known: KnownTxFields,
+  walletId: string,
+  pluginId: string
+): EdgeTx => ({
+  ...patch,
+  walletId,
+  pluginId,
+  feeRateUsed: known.feeRateUsed,
+  memos: known.memos ?? [],
+  ourReceiveAddresses: known.ourReceiveAddresses ?? [],
+  tokenData: new Map()
+})
+
+/**
+ * An update for a transaction the database already holds.
+ *
+ * It names only what the caller knows, so a memo or a receive address stored
+ * by the core stays. `null` clears a final answer that no longer holds.
+ */
+const makeTxPatch = (
+  patch: ChainTxFields,
+  known: KnownTxFields
+): EdgeTxPatch => {
+  const out: { [field: string]: unknown } = {}
+  for (const [field, value] of Object.entries({ ...patch, ...known })) {
+    if (value !== undefined) out[field] = value
+  }
+  if (patch.chainStatus == null) out.chainStatus = null
+  return { ...out, txid: patch.txid }
+}
 
 /** Identifies a change path, for the counters the engine reads. */
 export const addressPathToPrefix = (path: ChangePath): string =>
@@ -185,6 +274,8 @@ export interface DataLayer {
   // get the last used address index for a specific format
   lastUsedIndexByFormatPath: (path: ChangePath) => Promise<number>
   fetchAddress: (args: AddressPath | string) => Promise<AddressData | undefined>
+  /** Every address stored on a change path, in no particular order. */
+  fetchAddressesByChangePath: (path: ChangePath) => Promise<AddressData[]>
   /**
    * Several addresses at once, aligned to the script pubkeys that asked for
    * them, with `undefined` where one is not ours.
@@ -200,8 +291,7 @@ export interface DataLayer {
 export async function makeDataLayer(
   config: DataLayerConfig
 ): Promise<DataLayer> {
-  const { txDatabase: db, walletId, pluginId } = config
-  await db.defineTables(dataLayerTables)
+  const { txDatabase: db, log, walletId, pluginId } = config
 
   /**
    * Calculates the transaction value supplied (negative) or received
@@ -232,45 +322,14 @@ export async function makeDataLayer(
     return ourAmount
   }
 
-  const splitTransaction = (
-    tx: TransactionData
-  ): { edgeTx: EdgeTx; detail: TxDetail } => ({
-    edgeTx: {
-      walletId,
-      txid: tx.txid,
-      pluginId,
-      date: new Date(tx.date * 1000).toISOString(),
-      blockHeight: tx.blockHeight,
-      isSend: bs.lt(tx.ourAmount, '0'),
-      nativeAmounts: new Map([[CHAIN, tx.ourAmount]]),
-      networkFees: new Map([[CHAIN, tx.fees]]),
-      ourReceiveAddresses: [],
-      memos: [],
-      tokenData: new Map(),
-      signedTx: tx.hex
-    },
-    detail: {
-      txid: tx.txid,
-      hex: tx.hex,
-      fees: tx.fees,
-      inputs: tx.inputs,
-      outputs: tx.outputs,
-      ourIns: tx.ourIns,
-      ourOuts: tx.ourOuts
-    }
-  })
-
   const joinTransaction = (tx: EdgeTx, detail: TxDetail): TransactionData => ({
     txid: tx.txid,
     hex: detail.hex,
     blockHeight: tx.blockHeight,
-    // `EdgeConfirmationState` also carries 'failed' and 'syncing', which this
-    // type predates. Neither is a UTXO chain's answer, so they read as
-    // unconfirmed rather than widening a type the engine switches on.
-    confirmations:
-      tx.confirmations === 'failed' || tx.confirmations === 'syncing'
-        ? 'unconfirmed'
-        : tx.confirmations,
+    // Absent unless the engine gave a final answer, which leaves the count to
+    // the core. No UTXO chain reports 'failed', so it reads as unconfirmed
+    // rather than widening a type the engine switches on.
+    confirmations: tx.chainStatus === 'failed' ? 'unconfirmed' : tx.chainStatus,
     date: Math.round(new Date(tx.date).valueOf() / 1000),
     fees: detail.fees,
     inputs: detail.inputs,
@@ -285,6 +344,9 @@ export async function makeDataLayer(
    *
    * One `getRows` for the whole page rather than one per transaction, because
    * every call is a bridge round trip.
+   *
+   * A transaction with no detail row cannot be rebuilt. It is left out, and
+   * the next report from the network writes the missing half.
    */
   const joinTransactions = async (
     txs: EdgeTx[]
@@ -294,10 +356,18 @@ export async function makeDataLayer(
       { table: 'txDetail', keys: txs.map(tx => tx.txid) }
     ])
     const out: TransactionData[] = []
+    const missing: string[] = []
     txs.forEach((tx, i) => {
       const detail = result.rows[i] as TxDetail | undefined
-      if (detail != null) out.push(joinTransaction(tx, detail))
+      if (detail == null) missing.push(tx.txid)
+      else out.push(joinTransaction(tx, detail))
     })
+    if (missing.length > 0) {
+      log.warn(
+        `DataLayer: ${missing.length} transactions have no txDetail row: ` +
+          missing.slice(0, MAX_LOGGED_TXIDS).join(', ')
+      )
+    }
     return out
   }
 
@@ -311,16 +381,37 @@ export async function makeDataLayer(
 
   /*
    * `numTransactions` and `numAddressesByFormatPath` are synchronous in this
-   * interface and called from synchronous engine code, so they cannot become
-   * queries. They are seeded once here and maintained on write, which is what
-   * the baselets did too.
+   * interface and called from synchronous engine code, so they cannot be
+   * queries. They are seeded once here and maintained on write.
    */
   let numTransactions = await countTransactions(db)
   const addressCounts = await countAddresses(db)
 
-  const bumpAddressCount = (path: AddressPath): void => {
+  /**
+   * Moves a change path's count past an address that is now stored.
+   *
+   * The count is one more than the highest index, so filling a gap below it
+   * leaves it alone.
+   */
+  const raiseAddressCount = (path: AddressPath): void => {
     const key = addressPathToPrefix(path)
-    addressCounts.set(key, (addressCounts.get(key) ?? 0) + 1)
+    const count = addressCounts.get(key) ?? 0
+    addressCounts.set(key, Math.max(count, path.addressIndex + 1))
+  }
+
+  /*
+   * Saving a transaction or an address reads the stored row, merges into it,
+   * and writes it back. Two at once would each merge into the same old row,
+   * and the second write would lose what the first one learned.
+   */
+  const lock = new AwaitLock()
+  const withLock = async <T>(work: () => Promise<T>): Promise<T> => {
+    await lock.acquireAsync()
+    try {
+      return await work()
+    } finally {
+      lock.release()
+    }
   }
 
   /**
@@ -333,7 +424,8 @@ export async function makeDataLayer(
     tx: TransactionData,
     scriptPubkeys: string[]
   ): Promise<{ tx: TransactionData; isNew: boolean }> => {
-    const existing = await fetchOneTransaction(tx.txid)
+    const stored = await db.getTxs({ txids: [tx.txid] })
+    const [existing] = await joinTransactions(stored)
     const transaction = existing ?? tx
 
     for (const scriptPubkey of scriptPubkeys) {
@@ -354,22 +446,126 @@ export async function makeDataLayer(
       transaction.ourAmount = calculateTxAmount(transaction)
     }
 
+    // The latest report decides. One that says nothing keeps the earlier
+    // answer, unless the transaction has moved to another height since.
+    if (
+      tx.confirmations != null ||
+      tx.blockHeight !== transaction.blockHeight
+    ) {
+      transaction.confirmations = tx.confirmations
+    }
     transaction.blockHeight = tx.blockHeight
-    return { tx: transaction, isNew: existing == null }
+    return { tx: transaction, isNew: stored.length === 0 }
+  }
+
+  /** Saves a transaction and the coins it creates. Runs under the lock. */
+  const writeTransaction = async (
+    tx: TransactionData,
+    scriptPubkeys: string[],
+    utxos: UtxoData[],
+    known: KnownTxFields
+  ): Promise<TransactionData> => {
+    // The stored transaction wins if there is one, so `ourIns` and
+    // `ourOuts` accumulate across the calls that discover them.
+    const transaction = await prepareTransaction(tx, scriptPubkeys)
+    const { patch, detail } = splitTransactionRows(transaction.tx)
+
+    // Every part lands together or not at all:
+    const putRows: EdgeTableRows[] = [{ table: 'txDetail', rows: [detail] }]
+    if (utxos.length > 0) putRows.push({ table: 'utxo', rows: utxos })
+    const ops: EdgeBatchWrite = { putRows }
+    if (transaction.isNew) {
+      ops.saveTxs = [makeEdgeTx(patch, known, walletId, pluginId)]
+    } else {
+      ops.patchTxs = [makeTxPatch(patch, known)]
+    }
+    await db.batchWrite(ops)
+
+    if (transaction.isNew) ++numTransactions
+    return transaction.tx
+  }
+
+  /** Saves an address over whatever is stored. Runs under the lock. */
+  const writeAddress = async (address: AddressData): Promise<void> => {
+    const [result] = await db.getRows([
+      { table: 'address', keys: [address.scriptPubkey] }
+    ])
+    const existingAddress = result.rows[0] as AddressData | undefined
+
+    // Insert routine:
+    if (existingAddress == null) {
+      if (address.path != null) {
+        const [clash] = (await db.findRows('address', {
+          equals: {
+            '$.path.format': address.path.format,
+            '$.path.changeIndex': address.path.changeIndex,
+            '$.path.addressIndex': address.path.addressIndex
+          }
+        })) as AddressData[]
+        if (clash != null && clash.scriptPubkey !== address.scriptPubkey) {
+          throw new Error(
+            'Attempted to save address with an existing path, but different script pubkey'
+          )
+        }
+      }
+      await db.putRows([{ table: 'address', rows: [address] }])
+      if (address.path != null) raiseAddressCount(address.path)
+      return
+    }
+
+    // Update routine. Every field here only ever moves forwards, which is
+    // why this is a merge rather than a replace.
+    if (
+      address.lastQueriedBlockHeight > existingAddress.lastQueriedBlockHeight
+    ) {
+      existingAddress.lastQueriedBlockHeight = address.lastQueriedBlockHeight
+    }
+    if (address.lastQuery > existingAddress.lastQuery) {
+      existingAddress.lastQuery = address.lastQuery
+    }
+    if (address.lastTouched > existingAddress.lastTouched) {
+      existingAddress.lastTouched = address.lastTouched
+    }
+    if (address.balance != null) {
+      existingAddress.balance = address.balance
+    }
+
+    /*
+    Only update the path field if one was given and the existing address
+    currently does not have one. We never update paths for addresses, only
+    insert paths when they're not present.
+
+    NOTE: Addresses can be stored in the db without a path due to the
+    `EdgeCurrencyEngine.addGapLimitAddresses` function. Once an address
+    path is known, it should never be updated
+    */
+    if (address.path != null && existingAddress.path == null) {
+      existingAddress.path = address.path
+    }
+
+    if (address.used && !existingAddress.used) {
+      existingAddress.used = true
+    }
+
+    await db.putRows([{ table: 'address', rows: [existingAddress] }])
+    if (existingAddress.path != null) raiseAddressCount(existingAddress.path)
   }
 
   const dataLayer: DataLayer = {
     async clearAll(): Promise<void> {
-      // `runSql` is what makes this possible at all: the row API removes rows
-      // by key, and there is no key list for "everything".
-      await db.runSql`DELETE FROM ${db.address}`
-      await db.runSql`DELETE FROM ${db.utxo}`
-      await db.runSql`DELETE FROM ${db.txDetail}`
-      // Through the scoped view, so this can only ever reach this wallet:
-      await db.runSql`DELETE FROM ${db.tx_chain}`
+      await withLock(async () => {
+        // Four statements, because a batch has no way to say "everything".
+        // The addresses go first: a clear that stops part way leaves none of
+        // the heights that would keep the history from being fetched again.
+        await db.runSql`DELETE FROM ${db.address}`
+        await db.runSql`DELETE FROM ${db.utxo}`
+        // Through the scoped view, so this can only ever reach this wallet:
+        await db.runSql`DELETE FROM ${db.tx_chain}`
+        await db.runSql`DELETE FROM ${db.txDetail}`
 
-      numTransactions = 0
-      addressCounts.clear()
+        numTransactions = 0
+        addressCounts.clear()
+      })
     },
 
     async dumpData(): Promise<DumpDataReturn[]> {
@@ -381,14 +577,11 @@ export async function makeDataLayer(
         await dump('address'),
         await dump('utxo'),
         await dump('txDetail'),
-        { databaseName: 'tx_chain', data: await db.getTxs({ limit: 500 }) }
+        { databaseName: 'tx_chain', data: (await db.getTxs()).map(dumpTx) }
       ]
     },
 
     async saveUtxo(utxo: UtxoData): Promise<void> {
-      // One row. The `utxoIdsByScriptPubkey` inverted table it replaces had to
-      // be read, mutated and written back, and could disagree with the UTXOs
-      // it indexed if a write stopped half way.
       await db.putRows([{ table: 'utxo', rows: [utxo] }])
     },
 
@@ -418,39 +611,21 @@ export async function makeDataLayer(
     },
 
     async saveTransaction(args: SaveTransactionArgs): Promise<TransactionData> {
-      const { scriptPubkeys = [], tx } = args
-
-      // The stored transaction wins if there is one, so `ourIns` and
-      // `ourOuts` accumulate across the calls that discover them.
-      const transaction = await prepareTransaction(tx, scriptPubkeys)
-
-      // Both halves land together, which is what the height and date index
-      // baselets could not promise: they were separate writes under a lock
-      // that did not span them.
-      const { edgeTx, detail } = splitTransaction(transaction.tx)
-      await db.batchWrite({
-        saveTxs: [edgeTx],
-        putRows: [{ table: 'txDetail', rows: [detail] }]
-      })
-
-      if (transaction.isNew) ++numTransactions
-      return transaction.tx
+      const { known = {}, scriptPubkeys = [], tx } = args
+      return await withLock(
+        async () => await writeTransaction(tx, scriptPubkeys, [], known)
+      )
     },
 
-    async saveTransactionWithUtxos({ tx, scriptPubkeys, utxos }) {
-      const transaction = await prepareTransaction(tx, scriptPubkeys ?? [])
-      const { edgeTx, detail } = splitTransaction(transaction.tx)
-
-      await db.batchWrite({
-        saveTxs: [edgeTx],
-        putRows: [
-          { table: 'txDetail', rows: [detail] },
-          { table: 'utxo', rows: utxos }
-        ]
-      })
-
-      if (transaction.isNew) ++numTransactions
-      return transaction.tx
+    async saveTransactionWithUtxos({
+      known = {},
+      scriptPubkeys = [],
+      tx,
+      utxos
+    }) {
+      return await withLock(
+        async () => await writeTransaction(tx, scriptPubkeys, utxos, known)
+      )
     },
 
     async updateUtxos({ remove, save }) {
@@ -482,13 +657,11 @@ export async function makeDataLayer(
 
       if (blockHeightMax != null && blockHeight == null) blockHeight = 0
       if (blockHeight != null) {
-        // A `blockHeight` with no maximum means that height exactly, which is
-        // what the range index this replaces meant by a one-ended query.
+        // A `blockHeight` with no maximum means that height exactly:
         const txs = await db.getTxs({
           minBlockHeight: blockHeight,
           maxBlockHeight: blockHeightMax ?? blockHeight,
-          sort: { field: 'blockHeight', direction: 'desc' },
-          limit: 500
+          sort: { field: 'blockHeight', direction: 'desc' }
         })
         out.push(...(await joinTransactions(txs)))
       }
@@ -503,9 +676,10 @@ export async function makeDataLayer(
 
         const txs = await db.getTxs({
           afterDate: new Date(unixTime(startDate.getTime()) * 1000),
-          beforeDate: new Date(unixTime(endDate.getTime()) * 1000),
+          // `beforeDate` is exclusive, and `endDate` is not:
+          beforeDate: new Date((unixTime(endDate.getTime()) + 1) * 1000),
           offset: startIndex,
-          limit: startEntries ?? 500
+          limit: startEntries
         })
         out.push(...(await joinTransactions(txs)))
       }
@@ -514,68 +688,7 @@ export async function makeDataLayer(
     },
 
     async saveAddress(address: AddressData): Promise<void> {
-      const [result] = await db.getRows([
-        { table: 'address', keys: [address.scriptPubkey] }
-      ])
-      const existingAddress = result.rows[0] as AddressData | undefined
-
-      // Insert routine:
-      if (existingAddress == null) {
-        if (address.path != null) {
-          const [clash] = (await db.findRows('address', {
-            equals: {
-              '$.path.format': address.path.format,
-              '$.path.changeIndex': address.path.changeIndex,
-              '$.path.addressIndex': address.path.addressIndex
-            }
-          })) as AddressData[]
-          if (clash != null && clash.scriptPubkey !== address.scriptPubkey) {
-            throw new Error(
-              'Attempted to save address with an existing path, but different script pubkey'
-            )
-          }
-          bumpAddressCount(address.path)
-        }
-        await db.putRows([{ table: 'address', rows: [address] }])
-        return
-      }
-
-      // Update routine. Every field here only ever moves forwards, which is
-      // why this is a merge rather than a replace.
-      if (
-        address.lastQueriedBlockHeight > existingAddress.lastQueriedBlockHeight
-      ) {
-        existingAddress.lastQueriedBlockHeight = address.lastQueriedBlockHeight
-      }
-      if (address.lastQuery > existingAddress.lastQuery) {
-        existingAddress.lastQuery = address.lastQuery
-      }
-      if (address.lastTouched > existingAddress.lastTouched) {
-        existingAddress.lastTouched = address.lastTouched
-      }
-      if (address.balance != null) {
-        existingAddress.balance = address.balance
-      }
-
-      /*
-      Only update the path field if one was given and the existing address
-      currently does not have one. We never update paths for addresses, only
-      insert paths when they're not present.
-
-      NOTE: Addresses can be stored in the db without a path due to the
-      `EdgeCurrencyEngine.addGapLimitAddresses` function. Once an address
-      path is known, it should never be updated
-      */
-      if (address.path != null && existingAddress.path == null) {
-        existingAddress.path = address.path
-        bumpAddressCount(address.path)
-      }
-
-      if (address.used && !existingAddress.used) {
-        existingAddress.used = true
-      }
-
-      await db.putRows([{ table: 'address', rows: [existingAddress] }])
+      await withLock(async () => await writeAddress(address))
     },
 
     numAddressesByFormatPath(path: ChangePath): number {
@@ -583,9 +696,6 @@ export async function makeDataLayer(
     },
 
     async lastUsedIndexByFormatPath(path: ChangePath): Promise<number> {
-      // The `lastUsedByFormatPath` baselet was a running maximum, written by
-      // whichever code path happened to notice. This reads the index instead,
-      // so it cannot be stale.
       const [address] = (await db.findRows('address', {
         equals: {
           '$.path.format': path.format,
@@ -620,6 +730,15 @@ export async function makeDataLayer(
       return address
     },
 
+    async fetchAddressesByChangePath(path: ChangePath): Promise<AddressData[]> {
+      return (await db.findRows('address', {
+        equals: {
+          '$.path.format': path.format,
+          '$.path.changeIndex': path.changeIndex
+        }
+      })) as AddressData[]
+    },
+
     async fetchAddresses(
       scriptPubkeys: string[]
     ): Promise<Array<AddressData | undefined>> {
@@ -633,28 +752,49 @@ export async function makeDataLayer(
   return dataLayer
 }
 
+/**
+ * One transaction in a data dump: chain data only. The user's own metadata,
+ * memos and swap records stay out, and the amounts are plain objects, because
+ * a `Map` serializes to `{}`.
+ */
+function dumpTx(tx: EdgeTx): object {
+  return {
+    txid: tx.txid,
+    date: tx.date,
+    blockHeight: tx.blockHeight,
+    chainStatus: tx.chainStatus,
+    isSend: tx.isSend,
+    nativeAmount: tx.nativeAmounts.get(CHAIN),
+    networkFee: tx.networkFees.get(CHAIN)
+  }
+}
+
 async function countTransactions(db: EdgeTxDatabase): Promise<number> {
   const rows = await db.runSql<{ n: number }>`
     SELECT count(*) AS n FROM ${db.tx_chain}`
   return rows[0]?.n ?? 0
 }
 
+/** One more than the highest address index stored, for each change path. */
 async function countAddresses(
   db: EdgeTxDatabase
 ): Promise<Map<string, number>> {
   const rows = await db.runSql<{
-    format: string
+    format: CurrencyFormat
     change: number
     n: number
   }>`
     SELECT doc ->> '$.path.format'      AS format,
            doc ->> '$.path.changeIndex' AS change,
-           count(*)                     AS n
+           max(doc ->> '$.path.addressIndex') + 1 AS n
       FROM ${db.address}
      WHERE doc ->> '$.path.format' IS NOT NULL
      GROUP BY format, change`
 
   const out = new Map<string, number>()
-  for (const row of rows) out.set(`${row.format}_${row.change}`, row.n)
+  for (const row of rows) {
+    const path: ChangePath = { format: row.format, changeIndex: row.change }
+    out.set(addressPathToPrefix(path), row.n)
+  }
   return out
 }

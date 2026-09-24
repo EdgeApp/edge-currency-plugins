@@ -8,10 +8,8 @@ import {
   asObject,
   asOptional,
   asString,
-  asValue,
   Cleaner
 } from 'cleaners'
-import { Disklet } from 'disklet'
 import {
   EdgeCurrencyEngineOptions,
   EdgeCurrencyInfo,
@@ -26,11 +24,13 @@ import { asUtxoData, TransactionData, UtxoData } from '../utxobased/db/types'
 import { UtxoInitOptions } from '../utxobased/engine/types'
 import { ScriptTemplates } from '../utxobased/info/scriptTemplates/types'
 import { UtxoPicker } from '../utxobased/keymanager/utxopicker'
+import { asCurrencyFormat } from './currencyFormat'
 import { EngineEmitter } from './EngineEmitter'
 import { PluginState } from './PluginState'
+import { PluginStore } from './pluginStore'
 
+export { asCurrencyFormat }
 export type CurrencyFormat = ReturnType<typeof asCurrencyFormat>
-export const asCurrencyFormat = asValue('bip32', 'bip44', 'bip49', 'bip84')
 
 // Path up to changeIndex
 export interface ChangePath {
@@ -379,7 +379,7 @@ export const asFeeInfo = (fallback?: FeeInfo): Cleaner<FeeInfo> =>
 export interface EngineConfig {
   walletInfo: EdgeWalletInfo
   pluginInfo: PluginInfo
-  pluginDisklet: Disklet
+  pluginStore: PluginStore
   currencyTools: EdgeCurrencyTools
   engineOptions: EdgeCurrencyEngineOptions
   emitter: EngineEmitter

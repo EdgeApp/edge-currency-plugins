@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 import * as chai from 'chai'
 import { expect } from 'chai'
-import { makeMemoryTxDatabase } from 'edge-core-js'
+import { EdgeTxDatabase } from 'edge-core-js/types'
 
 import {
   DataLayer,
@@ -16,6 +16,8 @@ import {
 } from '../../../../src/common/utxobased/db/types'
 import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 import { unixTime } from '../../../../src/util/unixTime'
+import { testLog } from '../../../util/testLog'
+import { makeRecordingLog, makeWalletTables } from '../../../utils'
 
 chai.should()
 
@@ -30,11 +32,16 @@ interface Fixtures {
 /** A DataLayer over its own empty in-memory database. */
 const makeFreshDataLayer = async (): Promise<DataLayer> => {
   const walletId = Buffer.alloc(32, 0x11).toString('base64')
-  const txDatabase = await makeMemoryTxDatabase({
+  const txDatabase = await makeWalletTables({
     walletId,
     pluginId: 'bitcoin'
   })
-  return await makeDataLayer({ txDatabase, walletId, pluginId: 'bitcoin' })
+  return await makeDataLayer({
+    txDatabase,
+    log: testLog,
+    walletId,
+    pluginId: 'bitcoin'
+  })
 }
 
 const makeFixtures = async (): Promise<Fixtures> => {
@@ -915,12 +922,10 @@ describe('DataLayer atomic writes', () => {
     expect(ids).eql(['new'])
   })
 
-  it('keeps the removals when the writes fail', async () => {
+  it('keeps the old UTXOs when the write fails', async () => {
     const dataLayer = await makeFreshDataLayer()
     await dataLayer.saveUtxo(makeUtxo('old'))
 
-    // The window an RBF replacement used to fall into: the coins it spends
-    // are gone and nothing accounts for them.
     let failed = false
     try {
       await dataLayer.updateUtxos({
@@ -934,5 +939,249 @@ describe('DataLayer atomic writes', () => {
 
     const ids = (await dataLayer.fetchUtxos({})).map(utxo => utxo?.id)
     expect(ids).eql(['old'])
+  })
+
+  it('keeps what a send knew when the network reports it', async () => {
+    const txDatabase = await makeWalletTables({
+      walletId: Buffer.alloc(32, 0x11).toString('base64'),
+      pluginId: 'bitcoin'
+    })
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId: Buffer.alloc(32, 0x11).toString('base64'),
+      pluginId: 'bitcoin'
+    })
+    const known = {
+      feeRateUsed: { satPerVByte: 5 },
+      memos: [{ type: 'text' as const, value: 'rent' }],
+      ourReceiveAddresses: ['address1']
+    }
+    await dataLayer.saveTransaction({ tx: makeTx('tx1'), known })
+    await dataLayer.saveTransaction({
+      tx: { ...makeTx('tx1'), blockHeight: 7 }
+    })
+
+    const [saved] = await txDatabase.getTxs({ txids: ['tx1'] })
+    expect(saved.blockHeight).eql(7)
+    expect(saved.ourReceiveAddresses).eql(known.ourReceiveAddresses)
+    expect(saved.memos.map(memo => memo.value)).eql(['rent'])
+    expect(saved.feeRateUsed).eql(known.feeRateUsed)
+  })
+
+  it('leaves out and logs a transaction with no detail row', async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+    const { log, lines } = makeRecordingLog()
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log,
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    await dataLayer.saveTransaction({ tx: makeTx('tx1') })
+    await dataLayer.saveTransaction({ tx: makeTx('tx2') })
+    await txDatabase.removeRows([{ table: 'txDetail', keys: ['tx1'] }])
+
+    const txs = await dataLayer.fetchTransactions({ blockHeight: 1 })
+    expect(txs.map(tx => tx?.txid)).eql(['tx2'])
+    expect(lines.length).eql(1)
+    expect(lines[0].level).eql('warn')
+    expect(lines[0].text).includes('tx1')
+
+    // The next report restores the detail:
+    await dataLayer.saveTransaction({ tx: makeTx('tx1') })
+    const [restored] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(restored?.txid).eql('tx1')
+  })
+
+  it('dumps the chain data without what the user wrote', async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    await dataLayer.saveTransaction({
+      tx: { ...makeTx('tx1'), fees: '321', ourAmount: '654' },
+      known: { memos: [{ type: 'text' as const, value: 'my secret note' }] }
+    })
+    const text = JSON.stringify(await dataLayer.dumpData())
+    expect(text).includes('tx1')
+    expect(text).includes('321')
+    expect(text).includes('654')
+    expect(text).not.includes('my secret note')
+  })
+
+  it('keeps what two saves of one transaction each found', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    const tx = {
+      ...makeTx('tx1'),
+      outputs: [output1, { amount: '2', n: 1, scriptPubkey: 'pubkeyout2' }]
+    }
+
+    // Two addresses in the same transaction, each found by its own query:
+    await Promise.all([
+      dataLayer.saveTransaction({ tx, scriptPubkeys: ['pubkeyout1'] }),
+      dataLayer.saveTransaction({ tx, scriptPubkeys: ['pubkeyout2'] })
+    ])
+
+    const [saved] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(saved?.ourOuts).eql(['0', '1'])
+    expect(saved?.ourAmount).eql('3')
+    expect(dataLayer.numTransactions()).eql(1)
+  })
+
+  it('keeps what two saves of one address each found', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    const address: AddressData = {
+      scriptPubkey: 'pubkey1',
+      used: false,
+      lastQueriedBlockHeight: 0,
+      lastQuery: 0,
+      lastTouched: 0,
+      balance: '0'
+    }
+    await dataLayer.saveAddress(address)
+    await Promise.all([
+      dataLayer.saveAddress({ ...address, used: true, balance: undefined }),
+      dataLayer.saveAddress({ ...address, balance: '5' })
+    ])
+
+    const saved = await dataLayer.fetchAddress('pubkey1')
+    expect(saved?.used).eql(true)
+    expect(saved?.balance).eql('5')
+  })
+
+  it('returns every transaction of a long history', async function () {
+    this.timeout(20000)
+    const dataLayer = await makeFreshDataLayer()
+    const count = 620
+    for (let i = 0; i < count; ++i) {
+      await dataLayer.saveTransaction({ tx: makeTx(`tx${i}`) })
+    }
+
+    const byHeight = await dataLayer.fetchTransactions({ blockHeight: 1 })
+    expect(new Set(byHeight.map(tx => tx?.txid)).size).eql(count)
+    const byOptions = await dataLayer.fetchTransactions({
+      options: { tokenId: null }
+    })
+    expect(new Set(byOptions.map(tx => tx?.txid)).size).eql(count)
+    const fromIndex = await dataLayer.fetchTransactions({
+      options: { tokenId: null, startIndex: 10 }
+    })
+    expect(new Set(fromIndex.map(tx => tx?.txid)).size).eql(count - 10)
+    const page = await dataLayer.fetchTransactions({
+      options: { tokenId: null, startIndex: 10, startEntries: 5 }
+    })
+    expect(page.length).eql(5)
+  })
+})
+
+describe('DataLayer confirmations', () => {
+  const makeTx = (
+    blockHeight: number,
+    confirmations?: TransactionData['confirmations']
+  ): TransactionData => ({
+    txid: 'tx1',
+    hex: '',
+    blockHeight,
+    confirmations,
+    date: 10,
+    fees: '1',
+    inputs: [],
+    outputs: [],
+    ourIns: [],
+    ourOuts: [],
+    ourAmount: '0'
+  })
+  const save = async (
+    dataLayer: DataLayer,
+    tx: TransactionData
+  ): Promise<TransactionData['confirmations']> => {
+    await dataLayer.saveTransaction({ tx })
+    const [saved] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    return saved?.confirmations
+  }
+
+  it('keeps an InstantSend lock on an unmined transaction', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    expect(await save(dataLayer, makeTx(0))).eql(undefined)
+    expect(await save(dataLayer, makeTx(0, 'confirmed'))).eql('confirmed')
+    // An address query that carries no answer does not take it back:
+    expect(await save(dataLayer, makeTx(0))).eql('confirmed')
+  })
+
+  it('takes the latest answer', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    await save(dataLayer, makeTx(0, 'confirmed'))
+    expect(await save(dataLayer, makeTx(0, 'dropped'))).eql('dropped')
+  })
+
+  it('forgets the answer when the height moves', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    await save(dataLayer, makeTx(0, 'confirmed'))
+    // An RBF replacement marks the old transaction with a height of -1:
+    expect(await save(dataLayer, makeTx(-1))).eql(undefined)
+  })
+})
+
+describe('DataLayer address counts', () => {
+  const walletId = Buffer.alloc(32, 0x12).toString('base64')
+  const path = { format: 'bip44' as const, changeIndex: 0 as const }
+  const makeAddress = (addressIndex: number): AddressData => ({
+    scriptPubkey: `pubkey${addressIndex}`,
+    used: false,
+    lastQueriedBlockHeight: 0,
+    lastQuery: 0,
+    lastTouched: 0,
+    balance: '0',
+    path: { ...path, addressIndex }
+  })
+  const openDatabase = async (): Promise<EdgeTxDatabase> =>
+    await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+
+  it('counts past the highest index, over a gap', async () => {
+    const txDatabase = await openDatabase()
+    const args = { txDatabase, log: testLog, walletId, pluginId: 'bitcoin' }
+    const dataLayer = await makeDataLayer(args)
+    for (const index of [0, 1, 3])
+      await dataLayer.saveAddress(makeAddress(index))
+    expect(dataLayer.numAddressesByFormatPath(path)).eql(4)
+
+    // The next launch reads the same count from the rows:
+    const reopened = await makeDataLayer(args)
+    expect(reopened.numAddressesByFormatPath(path)).eql(4)
+
+    // Filling the gap does not move the count past the last address:
+    await reopened.saveAddress(makeAddress(2))
+    expect(reopened.numAddressesByFormatPath(path)).eql(4)
+  })
+
+  it('does not count an address that was not stored', async () => {
+    const txDatabase = await openDatabase()
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    const { putRows } = txDatabase
+    txDatabase.putRows = async () => {
+      throw new Error('disk full')
+    }
+    let message = ''
+    await dataLayer.saveAddress(makeAddress(0)).catch((error: unknown) => {
+      message = String(error)
+    })
+    expect(message).eql('Error: disk full')
+    expect(dataLayer.numAddressesByFormatPath(path)).eql(0)
+
+    // The failure does not hold the lock, and the retry counts once:
+    txDatabase.putRows = putRows
+    await dataLayer.saveAddress(makeAddress(0))
+    expect(dataLayer.numAddressesByFormatPath(path)).eql(1)
   })
 })

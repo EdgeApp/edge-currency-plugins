@@ -1657,17 +1657,11 @@ const processDataLayerUtxos = async (
   // Modify existing UTXO set
   //
 
-  let oldBalance = '0'
   for (const utxo of currentUtxos) {
     if (utxo == null)
       throw new Error(
         'Unexpected undefined utxo when processing unspent transactions'
       )
-    if (!utxo.spent) {
-      // Accumulate over the current address balance
-      oldBalance = add(utxo.value, oldBalance)
-    }
-
     // If the UTXO isn't present in the update UTXO set, then it is spent or dropped.
     // Remove it from the database if so
     if (updatedUtxos[utxo.id] == null) {
@@ -1687,14 +1681,8 @@ const processDataLayerUtxos = async (
     }
   }
 
-  /*
-  The removals and the writes land together.
-
-  Removing first and saving second -- which is what this did, under a mutex
-  that covered neither against the other -- leaves a window where the coins a
-  replacement spends are gone and nothing accounts for them. An RBF
-  replacement interrupted there loses UTXOs outright.
-  */
+  // One write, so no crash can remove the spent coins without saving the coins
+  // that replace them:
   await common.dataLayer.updateUtxos({
     remove: utxoIdsToRemove,
     save: Object.values(updatedUtxos)
@@ -1703,6 +1691,13 @@ const processDataLayerUtxos = async (
   //
   // Balance update
   //
+
+  // The address row holds the balance last reported. The stored UTXOs cannot
+  // stand in for it: a send saves its coins before it gets here, so they
+  // already add up to the new balance.
+  const address = await common.dataLayer.fetchAddress(scriptPubkey)
+  const oldBalance =
+    address?.balance == null || address.balance === '' ? '0' : address.balance
 
   // Address balance and emit address balance change event
   if (newBalance !== oldBalance) {
@@ -1723,8 +1718,6 @@ const processDataLayerUtxos = async (
     )
 
     // Update balances for address that have this scriptPubkey
-    const address = await common.dataLayer.fetchAddress(scriptPubkey)
-
     if (address == null) {
       throw new Error('address not found when processing UTXO transactions')
     }
