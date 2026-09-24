@@ -9,7 +9,13 @@ import {
 } from 'edge-core-js/types'
 import { makeMemlet, Memlet } from 'memlet'
 
+import {
+  FailureReporter,
+  makeFailureReporter
+} from '../../util/failureReporter'
 import { removeUndefined } from '../../util/filterUndefined'
+import { makeResponseError } from '../../util/responseError'
+import { sanitizeServerUri } from '../../util/sanitizeServerUri'
 import { FEES_PATH, INFO_SERVER_URI } from '../constants'
 import { asFeeInfo, FeeInfo, PluginInfo } from '../plugin/types'
 import { calcMinerFeePerByte } from './calcMinerFeePerByte'
@@ -25,6 +31,10 @@ interface Common {
   log: EdgeLog
 }
 
+interface FetchCommon extends Common {
+  reportFailure: FailureReporter
+}
+
 export interface Fees {
   start: () => Promise<void>
   stop: () => void
@@ -34,7 +44,10 @@ export interface Fees {
 }
 
 export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
-  const { disklet, pluginInfo, ...common } = config
+  const { disklet, pluginInfo, io, log } = config
+  // Every fee request repeats on a timer, in every wallet:
+  const reportFailure = makeFailureReporter(log)
+  const common: FetchCommon = { io, log, reportFailure }
   const { currencyInfo, engineInfo } = pluginInfo
 
   const memlet = makeMemlet(disklet)
@@ -136,26 +149,27 @@ const sumSpendTargets = (spendTargets: EdgeSpendTarget[]): string =>
     return bs.add(amount, nativeAmount)
   }, '0')
 
-interface FetchFeesArgs<T> extends Common {
+interface FetchFeesArgs<T> extends FetchCommon {
   uri: string
   cleaner: Cleaner<T>
 }
 const fetchFees = async <T>(args: FetchFeesArgs<T>): Promise<T | null> => {
-  const { uri, cleaner, io, log } = args
+  const { uri, cleaner, io, reportFailure } = args
+  const failure = `Fees: cannot fetch from ${sanitizeServerUri(uri)}`
 
   try {
     const response = await io.fetch(uri)
-    if (!response.ok) throw new Error(`Error fetching fees from ${uri}`)
+    if (!response.ok) throw await makeResponseError(response)
 
     const fees = await response.json()
     return cleaner(fees)
-  } catch (err) {
-    log(err.message)
+  } catch (error: unknown) {
+    reportFailure(failure, error)
     return null
   }
 }
 
-interface FetchFeesFromVendorArgs extends Common {
+interface FetchFeesFromVendorArgs extends FetchCommon {
   mempoolSpaceFeeInfoServer?: string
 }
 
