@@ -10,6 +10,7 @@ import {
   EdgeGetReceiveAddressOptions,
   EdgeGetTransactionsOptions,
   EdgePaymentProtocolInfo,
+  EdgeScratchDatabase,
   EdgeSignMessageOptions,
   EdgeSpendInfo,
   EdgeTokenIdOptions,
@@ -27,7 +28,8 @@ import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import { makeMetadata } from '../../plugin/Metadata'
 import { EngineConfig, TxOptions } from '../../plugin/types'
 import { upgradeMemos } from '../../upgradeMemos'
-import { DataLayer, makeDataLayer } from '../db/DataLayer'
+import { DataLayer, dataLayerTables, makeDataLayer } from '../db/DataLayer'
+import { deleteBaselets, migrateBaselets } from '../db/migrateBaselets'
 import {
   fromEdgeTransaction,
   toEdgeTransaction
@@ -68,7 +70,10 @@ import {
   pathToPurposeType,
   sumUtxos
 } from './utils'
-import { makeUtxoEngineProcessor } from './UtxoEngineProcessor'
+import {
+  makeUtxoEngineProcessor,
+  UtxoEngineProcessor
+} from './UtxoEngineProcessor'
 import { makeUtxoWalletTools } from './UtxoWalletTools'
 
 export async function makeUtxoEngine(
@@ -76,15 +81,22 @@ export async function makeUtxoEngine(
 ): Promise<EdgeCurrencyEngine> {
   const {
     pluginInfo,
-    pluginDisklet,
+    pluginStore,
     emitter,
     engineOptions,
     io,
     pluginState
   } = config
-  // `walletLocalDisklet` is gone from this list: the engine's storage is the
-  // transaction database now. The encrypted one survives, for private keys.
-  const { log, txDatabase, walletLocalEncryptedDisklet } = engineOptions
+  // The engine's storage is the transaction database. `legacyDisklet` is
+  // read-only, and reaches exactly two places: the one-shot baselet import,
+  // and the resync that deletes what it imported from. The extended private
+  // keys stay out of the database: they are cached on the encrypted disklet.
+  const {
+    legacyDisklet,
+    log,
+    txDatabase,
+    walletLocalEncryptedDisklet
+  } = engineOptions
   const { currencyInfo, engineInfo, coinInfo } = pluginInfo
   const userSettings = asUtxoUserSettings(engineOptions.userSettings)
 
@@ -118,7 +130,7 @@ export async function makeUtxoEngine(
   })
 
   const fees = await makeFees({
-    disklet: pluginDisklet,
+    pluginStore,
     pluginInfo,
     io,
     log: config.engineOptions.log
@@ -126,14 +138,26 @@ export async function makeUtxoEngine(
 
   if (txDatabase == null) {
     throw new Error(
-      'This wallet needs a transaction database. Turn on ' +
-        '`EdgeContextOptions.transactionDatabase`, on a platform that has one.'
+      'This wallet needs a transaction database, and the core gave it none.'
     )
   }
+
+  // Before the metadata, which writes a zero balance on a miss and reads its
+  // row only once: the imported balance has to be the row it finds.
+  await txDatabase.defineTables(dataLayerTables)
+  await migrateBaselets({
+    txDatabase,
+    legacyDisklet,
+    log,
+    walletId: walletInfo.id,
+    pluginId: pluginInfo.currencyInfo.pluginId,
+    walletTools
+  })
   const metadata = await makeMetadata({ txDatabase, emitter, log })
 
   const dataLayer = await makeDataLayer({
     txDatabase,
+    log,
     walletId: walletInfo.id,
     pluginId: pluginInfo.currencyInfo.pluginId
   })
@@ -141,9 +165,9 @@ export async function makeUtxoEngine(
   // private keys.
   let nonceDataLayer: DataLayer | undefined
 
-  // Scratch databases opened for sweeps, closed when the engine stops. A
-  // sweep that throws must not leave its file behind.
-  const scratchDatabases: Array<{ close: () => Promise<void> }> = []
+  // Sweeps in progress, by the function that cancels each. Stopping the engine
+  // cancels them all.
+  const activeSweeps = new Set<() => Promise<void>>()
 
   /**
    * This is a stateful function, which means it is both a setter and a getter.
@@ -397,10 +421,13 @@ export async function makeUtxoEngine(
       // confirmation can show the user where the accelerated funds go:
       let nativeAmount = '0'
       const spendTargets: EdgeTransaction['spendTargets'] = []
-      for (const output of newTx.outputs) {
-        const scriptPubkey = output.scriptPubkey.toString('hex')
-        const own = await dataLayer.fetchAddress(scriptPubkey)
-        if (own == null) {
+      const newScriptPubkeys = newTx.outputs.map(output =>
+        output.scriptPubkey.toString('hex')
+      )
+      const newAddresses = await dataLayer.fetchAddresses(newScriptPubkeys)
+      for (const [index, output] of newTx.outputs.entries()) {
+        const scriptPubkey = newScriptPubkeys[index]
+        if (newAddresses[index] == null) {
           // Not our output
           nativeAmount = bs.sub(nativeAmount, output.value.toString())
           // A memo output (OP_RETURN) pays nobody, so it names no payee:
@@ -476,12 +503,7 @@ export async function makeUtxoEngine(
       fees.stop()
       pluginState.removeEngine(engineProcessor)
 
-      // A sweep's scratch database is deleted with it. Leaving one behind
-      // would leave an imported key's transaction history on the device.
-      while (scratchDatabases.length > 0) {
-        const scratch = scratchDatabases.pop()
-        await scratch?.close().catch(error => log.error(error))
-      }
+      await Promise.all([...activeSweeps].map(async cancel => await cancel()))
     },
 
     getBalance(_opts: EdgeTokenIdOptions): string {
@@ -782,10 +804,13 @@ export async function makeUtxoEngine(
       const ourScriptPubkeys: string[] = tx.inputs.map(input =>
         input.scriptPubkey.toString('hex')
       )
-      for (const output of tx.outputs) {
-        const scriptPubkey = output.scriptPubkey.toString('hex')
-        const own = await makeSpendDataLayer.fetchAddress(scriptPubkey)
-        if (own == null) {
+      const scriptPubkeys = tx.outputs.map(output =>
+        output.scriptPubkey.toString('hex')
+      )
+      const addresses = await makeSpendDataLayer.fetchAddresses(scriptPubkeys)
+      for (const [index, output] of tx.outputs.entries()) {
+        const scriptPubkey = scriptPubkeys[index]
+        if (addresses[index] == null) {
           // Not our output
           nativeAmount = bs.sub(nativeAmount, output.value.toString())
         } else {
@@ -840,17 +865,30 @@ export async function makeUtxoEngine(
       // Stops the engine
       await engine.killEngine()
 
-      // Clear cache and state
-      await dataLayer.clearAll()
-      await pluginState.clearCache()
-      await metadata.clear()
-      await fees.clearCache()
+      try {
+        // The addresses and coins, then the balance they add up to:
+        await dataLayer.clearAll()
+        await metadata.clear()
+      } finally {
+        // The wallet syncs without these, so none of them can keep the engine
+        // from starting again:
+        const tolerate = async (
+          work: Promise<unknown>,
+          name: string
+        ): Promise<void> => {
+          await work.catch((error: unknown) => {
+            log.error(`Resync: cannot ${name}`, error)
+          })
+        }
+        await tolerate(pluginState.clearCache(), 'clear the server cache')
+        await tolerate(fees.clearCache(), 'clear the fee cache')
+        // A lost import marker would read the old files straight back in:
+        await tolerate(deleteBaselets(legacyDisklet), 'delete the old files')
+        await tolerate(pluginState.refreshServers(), 'refresh the servers')
 
-      // Refresh the servers for the engine
-      await pluginState.refreshServers()
-
-      // Restart the engine
-      await engine.startEngine()
+        // Restart the engine
+        await engine.startEngine()
+      }
     },
 
     async saveTx(edgeTx: EdgeTransaction): Promise<void> {
@@ -881,26 +919,21 @@ export async function makeUtxoEngine(
 
       const tx = fromEdgeTransaction(edgeTx)
 
-      /*
-      The transaction and the coins it creates land together.
-
-      Saving the transaction first and deriving its UTXOs afterwards -- which
-      is what this did -- leaves a window where the send is recorded and its
-      own change output is not. The balance understates by the change, and
-      those coins are unspendable until a resync.
-
-      Deriving the UTXOs before the write is what makes that possible: the
-      lookup reads the transaction's outputs, not the stored transaction.
-      */
+      // One write, so no crash can record a send without its change output:
       const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
       await dataLayer.saveTransactionWithUtxos({
         tx,
         scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
-        utxos: ownUtxos
+        utxos: ownUtxos,
+        known: {
+          feeRateUsed: edgeTx.feeRateUsed,
+          memos: edgeTx.memos,
+          ourReceiveAddresses: edgeTx.ourReceiveAddresses
+        }
       })
 
-      // Reconcile the wider UTXO set and emit the balance change. Idempotent,
-      // and no longer the only thing standing between a send and its coins.
+      // Reconcile the wider UTXO set and emit the balance change, which is
+      // measured against the balance each address last reported.
       await engineProcessor.processUtxos(ownUtxos)
     },
 
@@ -1075,94 +1108,141 @@ export async function makeUtxoEngine(
       if (txDatabase.makeScratch == null) {
         throw new Error('This platform cannot sweep a private key')
       }
-      const tmpTxDatabase = await txDatabase.makeScratch()
-      scratchDatabases.push(tmpTxDatabase)
 
-      const tmpDisklet = makeMemoryDisklet()
-      const tmpEncryptedDisklet = makeMemoryDisklet()
-      const tmpEmitter = new EngineEmitter()
-      const tmpMetadata = await makeMetadata({
-        txDatabase: tmpTxDatabase,
-        emitter: tmpEmitter,
-        log
-      })
-      const tmpDataLayer = await makeDataLayer({
-        txDatabase: tmpTxDatabase,
-        walletId: tmpWalletInfo.id,
-        pluginId: pluginInfo.currencyInfo.pluginId
-      })
-      const tmpWalletTools = makeUtxoWalletTools({
-        pluginInfo,
-        publicKey: tmpWalletInfo.keys.publicKey
-      })
+      let cancelled = false
+      let tmpEngineProcessor: UtxoEngineProcessor | undefined
+      let rejectSweep: ((error: Error) => void) | undefined
+      const makeCancelError = (): Error =>
+        new Error('Sweep: cancelled, because the wallet stopped')
+      const throwIfCancelled = (): void => {
+        if (cancelled) throw makeCancelError()
+      }
+      const cancelSweep = async (): Promise<void> => {
+        cancelled = true
+        rejectSweep?.(makeCancelError())
+        await tmpEngineProcessor?.stop()
+        await closeScratch()
+      }
+      activeSweeps.add(cancelSweep)
 
-      // Wait for the imported wallet to finish syncing then create an
-      // EdgeTransaction using the imported wallet's balance.
-      const sweepTxPromise = new Promise<EdgeTransaction>((resolve, reject) => {
-        // Max spend after imported wallet finishes sync
-        tmpEmitter.on(EngineEvent.ADDRESSES_CHECKED, async (ratio: number) => {
-          if (ratio === 1) {
-            try {
-              await tmpEngineProcessor.stop()
-
-              const tmpUtxos = (await tmpDataLayer.fetchUtxos({
-                utxoIds: []
-              })) as UtxoData[]
-              if (tmpUtxos === null || tmpUtxos.length < 1) {
-                throw new Error('Private key has no funds')
-              }
-              const destAddress = await this.getFreshAddress({
-                tokenId: null
-              })
-              const nativeAmount = tmpMetadata.state.balance
-              const txOptions: TxOptions = {
-                utxos: tmpUtxos,
-                subtractFee: true
-              }
-              spendInfo.spendTargets = [
-                { publicAddress: destAddress.publicAddress, nativeAmount }
-              ]
-              spendInfo.otherParams = {
-                ...spendInfo.otherParams,
-                txOptions
-              }
-              nonceDataLayer = tmpDataLayer
-              const tx = await engine.makeSpend(spendInfo)
-              resolve(tx)
-            } catch (e) {
-              reject(e)
-            }
-          }
+      // Closing deletes the scratch database. Leaving one behind would leave
+      // an imported key's transaction history on the device.
+      let tmpTxDatabase: EdgeScratchDatabase | undefined
+      const closeScratch = async (): Promise<void> => {
+        const scratch = tmpTxDatabase
+        tmpTxDatabase = undefined
+        await scratch?.close().catch((error: unknown) => {
+          log.error('Sweep: cannot close the scratch database', error)
         })
-      })
+      }
 
-      const tmpEngineProcessor = makeUtxoEngineProcessor({
-        ...config,
-        dataLayer: tmpDataLayer,
-        emitter: tmpEmitter,
-        engineOptions: {
-          ...config.engineOptions,
-          // Required by the type, and unused: the throwaway engine stores
-          // everything in the scratch database above.
-          walletLocalDisklet: tmpDisklet,
-          walletLocalEncryptedDisklet: tmpEncryptedDisklet
-        },
-        pluginInfo: {
-          ...pluginInfo,
-          engineInfo: {
-            ...engineInfo,
-            // Disables setLookAhead because we're gonna load from WIFs
-            gapLimit: 0
+      try {
+        const scratch = await txDatabase.makeScratch()
+        tmpTxDatabase = scratch
+        throwIfCancelled()
+        await scratch.defineTables(dataLayerTables)
+        const tmpDisklet = makeMemoryDisklet()
+        const tmpEncryptedDisklet = makeMemoryDisklet()
+        const tmpEmitter = new EngineEmitter()
+        const tmpMetadata = await makeMetadata({
+          txDatabase: scratch,
+          emitter: tmpEmitter,
+          log
+        })
+        const tmpDataLayer = await makeDataLayer({
+          txDatabase: scratch,
+          log,
+          walletId: tmpWalletInfo.id,
+          pluginId: pluginInfo.currencyInfo.pluginId
+        })
+        const tmpWalletTools = makeUtxoWalletTools({
+          pluginInfo,
+          publicKey: tmpWalletInfo.keys.publicKey
+        })
+
+        // Wait for the imported wallet to finish syncing then create an
+        // EdgeTransaction using the imported wallet's balance.
+        const sweepTxPromise = new Promise<EdgeTransaction>(
+          (resolve, reject) => {
+            rejectSweep = reject
+            // Max spend after imported wallet finishes sync
+            tmpEmitter.on(
+              EngineEvent.ADDRESSES_CHECKED,
+              async (ratio: number) => {
+                if (ratio === 1) {
+                  try {
+                    await processor.stop()
+
+                    const tmpUtxos = (await tmpDataLayer.fetchUtxos({
+                      utxoIds: []
+                    })) as UtxoData[]
+                    if (tmpUtxos === null || tmpUtxos.length < 1) {
+                      throw new Error('Private key has no funds')
+                    }
+                    const destAddress = await this.getFreshAddress({
+                      tokenId: null
+                    })
+                    const nativeAmount = tmpMetadata.state.balance
+                    const txOptions: TxOptions = {
+                      utxos: tmpUtxos,
+                      subtractFee: true
+                    }
+                    spendInfo.spendTargets = [
+                      { publicAddress: destAddress.publicAddress, nativeAmount }
+                    ]
+                    spendInfo.otherParams = {
+                      ...spendInfo.otherParams,
+                      txOptions
+                    }
+                    nonceDataLayer = tmpDataLayer
+                    const tx = await engine.makeSpend(spendInfo)
+                    resolve(tx)
+                  } catch (e) {
+                    reject(e)
+                  }
+                }
+              }
+            )
           }
-        },
-        seenTxCheckpoint: () => '0',
-        walletTools: tmpWalletTools,
-        walletInfo: tmpWalletInfo
-      })
-      await tmpEngineProcessor.loadWifs(privateKeys)
-      await tmpEngineProcessor.start()
+        )
 
-      return await sweepTxPromise
+        const processor = makeUtxoEngineProcessor({
+          ...config,
+          dataLayer: tmpDataLayer,
+          emitter: tmpEmitter,
+          engineOptions: {
+            ...config.engineOptions,
+            // Required by the type, and unused: the throwaway engine stores
+            // everything in the scratch database above.
+            legacyDisklet: tmpDisklet,
+            walletLocalEncryptedDisklet: tmpEncryptedDisklet
+          },
+          pluginInfo: {
+            ...pluginInfo,
+            engineInfo: {
+              ...engineInfo,
+              // Disables setLookAhead because we're gonna load from WIFs
+              gapLimit: 0
+            }
+          },
+          seenTxCheckpoint: () => '0',
+          walletTools: tmpWalletTools,
+          walletInfo: tmpWalletInfo
+        })
+        tmpEngineProcessor = processor
+        const startSweep = async (): Promise<void> => {
+          throwIfCancelled()
+          await processor.loadWifs(privateKeys)
+          throwIfCancelled()
+          await processor.start()
+        }
+        const [sweepTx] = await Promise.all([sweepTxPromise, startSweep()])
+        return sweepTx
+      } finally {
+        activeSweeps.delete(cancelSweep)
+        await tmpEngineProcessor?.stop()
+        await closeScratch()
+      }
     },
 
     otherMethods: {}

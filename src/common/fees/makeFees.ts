@@ -1,28 +1,37 @@
 import * as bs from 'biggystring'
 import { asMaybe, Cleaner } from 'cleaners'
-import { Disklet } from 'disklet'
 import {
   EdgeIo,
   EdgeLog,
   EdgeSpendInfo,
   EdgeSpendTarget
 } from 'edge-core-js/types'
-import { makeMemlet, Memlet } from 'memlet'
 
+import {
+  FailureReporter,
+  makeFailureReporter
+} from '../../util/failureReporter'
 import { removeUndefined } from '../../util/filterUndefined'
-import { FEES_PATH, INFO_SERVER_URI } from '../constants'
+import { makeResponseError } from '../../util/responseError'
+import { sanitizeServerUri } from '../../util/sanitizeServerUri'
+import { INFO_SERVER_URI } from '../constants'
+import { PluginStore } from '../plugin/pluginStore'
 import { asFeeInfo, FeeInfo, PluginInfo } from '../plugin/types'
 import { calcMinerFeePerByte } from './calcMinerFeePerByte'
 import { processMempoolSpaceFees } from './processMempoolSpaceFees'
 
 interface MakeFeesConfig extends Common {
-  disklet: Disklet
+  pluginStore: PluginStore
   pluginInfo: PluginInfo
 }
 
 interface Common {
   io: EdgeIo
   log: EdgeLog
+}
+
+interface FetchCommon extends Common {
+  reportFailure: FailureReporter
 }
 
 export interface Fees {
@@ -34,17 +43,28 @@ export interface Fees {
 }
 
 export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
-  const { disklet, pluginInfo, ...common } = config
+  const { pluginStore, pluginInfo, io, log } = config
+  // Every fee request repeats on a timer, in every wallet:
+  const reportFailure = makeFailureReporter(log)
+  const common: FetchCommon = { io, log, reportFailure }
   const { currencyInfo, engineInfo } = pluginInfo
 
-  const memlet = makeMemlet(disklet)
-  const feeInfo: FeeInfo = await fetchCachedFees(
-    memlet,
-    engineInfo.defaultFeeInfo
-  )
+  const feeInfo: FeeInfo = await pluginStore
+    .loadFees(engineInfo.defaultFeeInfo)
+    .catch((error: unknown) => {
+      log.error('Fees: cannot load the cached fees', error)
+      return engineInfo.defaultFeeInfo
+    })
   // The last time the fees were updated
   let timestamp = 0
-  let vendorIntervalId: NodeJS.Timeout
+  let vendorIntervalId: NodeJS.Timeout | undefined
+  // Counts the starts and stops, so a start can tell that it was superseded:
+  let generation = 0
+
+  const clearVendorInterval = (): void => {
+    if (vendorIntervalId != null) clearInterval(vendorIntervalId)
+    vendorIntervalId = undefined
+  }
 
   const updateVendorFees = async (): Promise<void> => {
     if (Date.now() - timestamp <= engineInfo.feeUpdateInterval) return
@@ -57,11 +77,16 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
     Object.assign(feeInfo, cleanedVendorFees)
     timestamp = Date.now()
 
-    await cacheFees(memlet, feeInfo)
+    // The estimate in memory is what sends use, so a failed save is not a
+    // failed update:
+    await pluginStore.saveFees(feeInfo).catch((error: unknown) => {
+      reportFailure('Fees: cannot save the fee cache', error)
+    })
   }
 
   return {
     async start(): Promise<void> {
+      const startGeneration = ++generation
       const edgeFees = await fetchFees({
         ...common,
         uri: `${INFO_SERVER_URI}/v1/networkFees/${currencyInfo.pluginId}`,
@@ -69,19 +94,22 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
       })
       Object.assign(feeInfo, edgeFees)
       await updateVendorFees()
-      vendorIntervalId = setInterval(
-        // eslint-disable-next-line @typescript-eslint/no-misused-promises
-        updateVendorFees,
-        engineInfo.feeUpdateInterval
-      )
+      if (generation !== startGeneration) return
+      clearVendorInterval()
+      vendorIntervalId = setInterval(() => {
+        updateVendorFees().catch((error: unknown) => {
+          reportFailure('Fees: cannot update the vendor fees', error)
+        })
+      }, engineInfo.feeUpdateInterval)
     },
 
     stop(): void {
-      clearInterval(vendorIntervalId)
+      ++generation
+      clearVendorInterval()
     },
 
     async clearCache(): Promise<void> {
-      await memlet.delete(FEES_PATH)
+      await pluginStore.clearFees()
     },
 
     async getRate(edgeSpendInfo: EdgeSpendInfo): Promise<string> {
@@ -117,18 +145,6 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
   }
 }
 
-const fetchCachedFees = async (
-  memlet: Memlet,
-  fallback: FeeInfo
-): Promise<FeeInfo> => {
-  const data = await memlet.getJson(FEES_PATH).catch(() => undefined)
-  const feeSettings = asMaybe(asFeeInfo(fallback), fallback)(data)
-  return feeSettings
-}
-
-const cacheFees = async (memlet: Memlet, feeInfo: FeeInfo): Promise<void> =>
-  await memlet.setJson(FEES_PATH, feeInfo)
-
 const sumSpendTargets = (spendTargets: EdgeSpendTarget[]): string =>
   spendTargets.reduce((amount, { nativeAmount }) => {
     if (nativeAmount == null)
@@ -136,26 +152,27 @@ const sumSpendTargets = (spendTargets: EdgeSpendTarget[]): string =>
     return bs.add(amount, nativeAmount)
   }, '0')
 
-interface FetchFeesArgs<T> extends Common {
+interface FetchFeesArgs<T> extends FetchCommon {
   uri: string
   cleaner: Cleaner<T>
 }
 const fetchFees = async <T>(args: FetchFeesArgs<T>): Promise<T | null> => {
-  const { uri, cleaner, io, log } = args
+  const { uri, cleaner, io, reportFailure } = args
+  const failure = `Fees: cannot fetch from ${sanitizeServerUri(uri)}`
 
   try {
     const response = await io.fetch(uri)
-    if (!response.ok) throw new Error(`Error fetching fees from ${uri}`)
+    if (!response.ok) throw await makeResponseError(response)
 
     const fees = await response.json()
     return cleaner(fees)
-  } catch (err) {
-    log(err.message)
+  } catch (error: unknown) {
+    reportFailure(failure, error)
     return null
   }
 }
 
-interface FetchFeesFromVendorArgs extends Common {
+interface FetchFeesFromVendorArgs extends FetchCommon {
   mempoolSpaceFeeInfoServer?: string
 }
 

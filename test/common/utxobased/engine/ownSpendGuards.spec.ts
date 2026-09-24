@@ -3,12 +3,14 @@ import { payments, script as bitcoinScript, Transaction } from 'altcoin-js'
 import { expect } from 'chai'
 import { Disklet, makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
+import { makeMemoryTxDatabase } from 'edge-core-js'
 import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeLog,
   EdgeTransaction,
+  EdgeTxDatabase,
   JsonObject
 } from 'edge-core-js/types'
 
@@ -21,6 +23,7 @@ import {
   TransactionData,
   UtxoData
 } from '../../../../src/common/utxobased/db/types'
+import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
 import { processAddressForTransactions } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
 import {
   makeUtxoWalletTools,
@@ -37,12 +40,20 @@ import {
 } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
 import { noOp, testLog } from '../../../util/testLog'
-import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
+import {
+  makeFakeIo,
+  makeFakeNativeIo,
+  makeMemoryPluginStore,
+  makeReadOnlyDisklet,
+  makeRecordingLog
+} from '../../../utils'
 
 const ECPair = ECPairFactory(secp256k1)
 
 const WALLET_TYPE = 'wallet:bitcoin'
 const WALLET_ID = '!'
+// The id the wallet's in-memory database is opened under:
+const WALLET_DATABASE_ID = Buffer.alloc(32, 0x44).toString('base64')
 
 // An address this wallet does not control; the recipient of the spends below.
 const RECIPIENT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
@@ -72,12 +83,6 @@ const CHANGE_PATH: AddressPath = {
   addressIndex: 0
 }
 
-// The DataLayer writes through a cache that flushes to disk on a timer:
-const FLUSH_WAIT_MS = 500
-
-const snooze = async (ms: number): Promise<void> =>
-  await new Promise(resolve => setTimeout(resolve, ms))
-
 const callbacks: EdgeCurrencyEngineCallbacks = {
   onAddressChanged: noOp,
   onAddressesChecked: noOp,
@@ -86,6 +91,8 @@ const callbacks: EdgeCurrencyEngineCallbacks = {
   onNewTokens: noOp,
   onSeenTxCheckpoint: noOp,
   onStakingStatusChanged: noOp,
+  onSubscribeAddresses: noOp,
+  onSyncStatusChanged: noOp,
   onTokenBalanceChanged: noOp,
   onTransactions: noOp,
   onTransactionsChanged: noOp,
@@ -146,6 +153,7 @@ const edgeTxFor = (record: TransactionData): EdgeTransaction => ({
 describe('own-spend guards in the engine', function () {
   this.timeout(20000)
 
+  const pluginDatabase = makeMemoryPluginStore()
   let plugin: EdgeCurrencyPlugin
   let keys: JsonObject
   let walletTools: UtxoWalletTools
@@ -166,6 +174,7 @@ describe('own-spend guards in the engine', function () {
       log: testLog,
       infoPayload: {},
       nativeIo: makeFakeNativeIo(),
+      pluginDatabase,
       pluginDisklet: makeMemoryDisklet()
     })
     // The plugin factory returns the generic core plugin type:
@@ -212,31 +221,48 @@ describe('own-spend guards in the engine', function () {
   })
 
   const makeEngine = async (
-    walletLocalDisklet: Disklet,
-    log: EdgeLog = testLog
+    txDatabase: EdgeTxDatabase,
+    log: EdgeLog = testLog,
+    overrides: Partial<EdgeCurrencyEngineCallbacks> = {},
+    files: Disklet = makeMemoryDisklet()
   ): Promise<EdgeCurrencyEngine> =>
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: WALLET_ID },
       {
-        callbacks,
+        callbacks: { ...callbacks, ...overrides },
         log,
-        walletLocalDisklet,
-        walletLocalEncryptedDisklet: walletLocalDisklet,
+        legacyDisklet: makeReadOnlyDisklet(files),
+        walletLocalEncryptedDisklet: makeMemoryDisklet(),
         customTokens: {},
         enabledTokenIds: [],
-        userSettings: {}
+        txDatabase,
+        userSettings: {},
+        walletSettings: {}
       }
     )
 
-  /** A wallet disk whose engine has derived its first addresses */
-  const makeWalletDisklet = async (): Promise<Disklet> => {
-    const disklet = makeMemoryDisklet()
-    const engine = await makeEngine(disklet)
+  /** A wallet database whose engine has derived its first addresses */
+  const makeWalletDatabase = async (): Promise<EdgeTxDatabase> => {
+    const txDatabase = await makeMemoryTxDatabase({
+      walletId: WALLET_DATABASE_ID,
+      pluginId: 'bitcoin'
+    })
+    const engine = await makeEngine(txDatabase)
     // The same initialization the core triggers when it loads a wallet:
     await engine.addGapLimitAddresses([])
-    await snooze(FLUSH_WAIT_MS)
-    return disklet
+    return txDatabase
   }
+
+  /** The wallet's rows, as a second DataLayer over the engine's database */
+  const openDataLayer = async (
+    txDatabase: EdgeTxDatabase
+  ): Promise<DataLayer> =>
+    await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId: WALLET_DATABASE_ID,
+      pluginId: 'bitcoin'
+    })
 
   /** The UTXO the wallet holds on its first receive address */
   const ownUtxo = (): UtxoData => ({
@@ -381,14 +407,13 @@ describe('own-spend guards in the engine', function () {
       record: TransactionData,
       utxos: UtxoData[] = [ownUtxo()]
     ): Promise<{ replacement: EdgeTransaction | null; warnings: string[] }> => {
-      const disklet = await makeWalletDisklet()
-      const dataLayer = await makeDataLayer({ disklet })
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
       for (const utxo of utxos) await dataLayer.saveUtxo(utxo)
       await dataLayer.saveTransaction({
         tx: record,
         scriptPubkeys: [receiveScript]
       })
-      await snooze(FLUSH_WAIT_MS)
 
       const warnings: string[] = []
       const log: EdgeLog = Object.assign(noOp, {
@@ -399,7 +424,7 @@ describe('own-spend guards in the engine', function () {
           warnings.push(message)
         }
       })
-      const engine = await makeEngine(disklet, log)
+      const engine = await makeEngine(txDatabase, log)
       if (engine.accelerate == null) throw new Error('accelerate is missing')
       const replacement = await engine.accelerate(edgeTxFor(record))
       return { replacement, warnings }
@@ -497,6 +522,352 @@ describe('own-spend guards in the engine', function () {
     })
   })
 
+  describe('saveTx()', function () {
+    it('reports the balance a send leaves behind, once', async function () {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      const record = recordFromHex(await makeOwnSpendHex(), [ownInput])
+      const changeScript = walletTools.getScriptPubkey(CHANGE_PATH).scriptPubkey
+      const change = record.outputs.find(
+        output => output.scriptPubkey === changeScript
+      )
+      if (change == null) throw new Error('No change output')
+
+      const balances: string[] = []
+      const engine = await makeEngine(txDatabase, testLog, {
+        onBalanceChanged: (_currencyCode, balance) => {
+          balances.push(balance)
+        }
+      })
+      const edgeTx: EdgeTransaction = {
+        ...edgeTxFor(record),
+        otherParams: {
+          unsignedTx: '',
+          ourScriptPubkeys: [receiveScript, changeScript],
+          psbt: {
+            base64: '',
+            inputs: record.inputs.map(input => ({
+              hash: Buffer.from(input.txId, 'hex').reverse(),
+              index: input.outputIndex,
+              scriptPubkey: Buffer.from(input.scriptPubkey, 'hex'),
+              sequence: input.sequence,
+              value: Number(input.amount)
+            })),
+            outputs: record.outputs.map(output => ({
+              scriptPubkey: Buffer.from(output.scriptPubkey, 'hex'),
+              value: Number(output.amount)
+            }))
+          }
+        }
+      }
+      // The core initializes an engine before anything can be sent from it:
+      await engine.addGapLimitAddresses([])
+      balances.length = 0
+
+      await engine.saveTx(edgeTx)
+      expect(balances).to.deep.equal([change.amount])
+      expect(engine.getBalance({ tokenId: null })).to.equal(change.amount)
+      const address = await dataLayer.fetchAddress(changeScript)
+      expect(address?.balance).to.equal(change.amount)
+
+      await engine.saveTx(edgeTx)
+      expect(balances).to.deep.equal([change.amount])
+    })
+  })
+
+  describe('saveTx() with a failing disk', function () {
+    it('saves neither the send nor its change', async function () {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      const engine = await makeEngine(txDatabase)
+      await dataLayer.saveUtxo(ownUtxo())
+      const record = recordFromHex(await makeOwnSpendHex(), [
+        { scriptPubkey: receiveScript, amount: String(UTXO_VALUE) }
+      ])
+      const edgeTx: EdgeTransaction = {
+        ...edgeTxFor(record),
+        memos: [{ type: 'text', value: 'rent' }],
+        ourReceiveAddresses: ['our address'],
+        otherParams: {
+          psbt: { inputs: [], outputs: [] },
+          ourScriptPubkeys: [receiveScript]
+        }
+      }
+
+      // The core initializes an engine before anything can be sent from it:
+      await engine.addGapLimitAddresses([])
+      const { batchWrite } = txDatabase
+      txDatabase.batchWrite = async ops => {
+        // The disk fails part way, on the last of the coins:
+        const hasUtxos = ops.putRows?.some(rows => rows.table === 'utxo')
+        const badRows = [{ table: 'utxo', rows: [{}] }]
+        await batchWrite({
+          ...ops,
+          putRows: [
+            ...(ops.putRows ?? []),
+            ...(hasUtxos === true ? badRows : [])
+          ]
+        })
+      }
+      let error: unknown
+      await engine.saveTx(edgeTx).catch((e: unknown) => (error = e))
+      expect(error).to.not.equal(undefined)
+      expect(await txDatabase.getTxs({ txids: [record.txid] })).to.deep.equal(
+        []
+      )
+      const utxoIds = async (): Promise<Array<string | undefined>> =>
+        (await dataLayer.fetchUtxos({})).map(utxo => utxo?.id)
+      expect(await utxoIds()).to.deep.equal([`${PREV_TXID}_0`])
+
+      // The same send goes in once the disk works, with all it knows:
+      txDatabase.batchWrite = batchWrite
+      await engine.saveTx(edgeTx)
+      const [saved] = await txDatabase.getTxs({ txids: [record.txid] })
+      expect(saved.memos.map(memo => memo.value)).to.deep.equal(['rent'])
+      expect(saved.ourReceiveAddresses).to.deep.equal(['our address'])
+      await engine.killEngine()
+    })
+  })
+
+  describe('resyncBlockchain()', function () {
+    const OLD_SCRIPT = '0014' + '77'.repeat(20)
+
+    /** A wallet with a row in every table and an old file on its disk. */
+    const makeUsedWallet = async (): Promise<{
+      files: Disklet
+      txDatabase: EdgeTxDatabase
+    }> => {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      await dataLayer.saveAddress({
+        scriptPubkey: OLD_SCRIPT,
+        used: true,
+        lastQueriedBlockHeight: 500,
+        lastQuery: 0,
+        lastTouched: 0,
+        balance: '5'
+      })
+      await dataLayer.saveUtxo(ownUtxo())
+      await dataLayer.saveTransaction({
+        tx: recordFromHex(await makeOwnSpendHex(), [
+          { scriptPubkey: receiveScript, amount: String(UTXO_VALUE) }
+        ])
+      })
+      const files = makeMemoryDisklet()
+      return { files, txDatabase }
+    }
+
+    const expectEmpty = async (txDatabase: EdgeTxDatabase): Promise<void> => {
+      const dataLayer = await openDataLayer(txDatabase)
+      expect(await dataLayer.fetchAddress(OLD_SCRIPT)).to.equal(undefined)
+      expect(await txDatabase.findRows('utxo', {})).to.deep.equal([])
+      expect(await txDatabase.findRows('txDetail', {})).to.deep.equal([])
+      expect(await txDatabase.getTxs({})).to.deep.equal([])
+    }
+
+    it('empties every table, deletes the old files and starts again', async function () {
+      const { files, txDatabase } = await makeUsedWallet()
+      const engine = await makeEngine(txDatabase, testLog, {}, files)
+      await files.setText('tables/utxoById/ab.json', '{}')
+      await files.setText('metadata.json', '{}')
+      await engine.resyncBlockchain()
+      await engine.killEngine()
+
+      await expectEmpty(txDatabase)
+      expect(await files.list()).to.deep.equal({})
+      // Starting derived the wallet's own addresses again:
+      const dataLayer = await openDataLayer(txDatabase)
+      const address = await dataLayer.fetchAddress(receiveScript)
+      expect(address?.lastQueriedBlockHeight).to.equal(0)
+    })
+
+    it('starts again when the caches and files cannot be cleared', async function () {
+      const { files, txDatabase } = await makeUsedWallet()
+      const { log, lines } = makeRecordingLog()
+      const engine = await makeEngine(
+        txDatabase,
+        log,
+        {},
+        {
+          ...files,
+          delete: async () => {
+            throw new Error('EBUSY')
+          }
+        }
+      )
+      const { removeRows, runSql } = pluginDatabase
+      const fail = async (): Promise<never> => {
+        throw new Error('disk failed')
+      }
+      pluginDatabase.removeRows = fail
+      pluginDatabase.runSql = fail
+      try {
+        await engine.resyncBlockchain()
+      } finally {
+        pluginDatabase.removeRows = removeRows
+        pluginDatabase.runSql = runSql
+      }
+      await engine.killEngine()
+
+      await expectEmpty(txDatabase)
+      const dataLayer = await openDataLayer(txDatabase)
+      expect(await dataLayer.fetchAddress(receiveScript)).to.not.equal(
+        undefined
+      )
+      const errors = lines
+        .filter(line => line.level === 'error')
+        .map(line => line.text)
+        .join('\n')
+      expect(errors).to.include('Resync: cannot clear the server cache')
+      expect(errors).to.include('Resync: cannot clear the fee cache')
+      expect(errors).to.include('Resync: cannot delete the old files')
+    })
+
+    it('starts again and rejects when the wallet cannot be cleared', async function () {
+      const { files, txDatabase } = await makeUsedWallet()
+      let reportedBalance = false
+      const engine = await makeEngine(
+        txDatabase,
+        testLog,
+        {
+          onBalanceChanged: () => (reportedBalance = true),
+          onTokenBalanceChanged: () => (reportedBalance = true)
+        },
+        files
+      )
+      txDatabase.runSql = async () => {
+        throw new Error('disk failed')
+      }
+      let error: unknown
+      await engine.resyncBlockchain().catch((e: unknown) => (error = e))
+      await engine.killEngine()
+      expect(String(error)).to.include('disk failed')
+      // Starting reports the balance:
+      expect(reportedBalance).to.equal(true)
+    })
+  })
+
+  describe('sweepPrivateKeys()', function () {
+    type MakeScratch = NonNullable<EdgeTxDatabase['makeScratch']>
+
+    /** Runs a sweep of an empty key, and stops the engine during it. */
+    const stopDuringSweep = async (
+      wrap: (makeScratch: MakeScratch, stop: () => void) => MakeScratch
+    ): Promise<{ closed: number; outcome: string }> => {
+      const txDatabase = await makeWalletDatabase()
+      const { makeScratch } = txDatabase
+      if (makeScratch == null) throw new Error('No scratch database')
+      let closed = 0
+      let stop = (): void => undefined
+      const stopped = new Promise<void>(resolve => (stop = resolve))
+      const countingScratch: MakeScratch = async () => {
+        const scratch = await makeScratch()
+        const { close } = scratch
+        scratch.close = async () => {
+          ++closed
+          await close()
+        }
+        return scratch
+      }
+      txDatabase.makeScratch = wrap(countingScratch, () => stop())
+      const engine = await makeEngine(txDatabase)
+      if (engine.sweepPrivateKeys == null) throw new Error('No sweep')
+      const sweep = engine
+        .sweepPrivateKeys({
+          tokenId: null,
+          privateKeys: [
+            ECPair.fromPrivateKey(Buffer.from(privateKey, 'hex')).toWIF()
+          ],
+          spendTargets: []
+        })
+        .then(
+          () => 'swept',
+          (error: unknown) => String(error)
+        )
+      await stopped
+      await engine.killEngine()
+      return { outcome: await sweep, closed }
+    }
+
+    it('ends when the engine stops during it', async function () {
+      const { closed, outcome } = await stopDuringSweep(
+        (makeScratch, stop) => async () => {
+          const scratch = await makeScratch()
+          // Long enough for the sweep to be waiting on the network:
+          setTimeout(stop, 200)
+          return scratch
+        }
+      )
+      expect(outcome).to.include('Sweep: cancelled')
+      expect(closed).to.equal(1)
+    })
+
+    it('closes a scratch database that opens after the engine stops', async function () {
+      const { closed, outcome } = await stopDuringSweep(
+        (makeScratch, stop) => async () => {
+          stop()
+          await new Promise(resolve => setTimeout(resolve, 50))
+          return await makeScratch()
+        }
+      )
+      expect(outcome).to.include('Sweep: cancelled')
+      expect(closed).to.equal(1)
+    })
+
+    it('refuses on a platform with no scratch database', async function () {
+      const txDatabase = await makeWalletDatabase()
+      txDatabase.makeScratch = undefined
+      const engine = await makeEngine(txDatabase)
+      let error: unknown
+      await engine
+        .sweepPrivateKeys?.({
+          tokenId: null,
+          privateKeys: ['any key'],
+          spendTargets: []
+        })
+        .catch((e: unknown) => (error = e))
+      expect(String(error)).to.include('cannot sweep a private key')
+      await engine.killEngine()
+    })
+
+    it('closes its scratch database when the sweep fails', async function () {
+      const txDatabase = await makeWalletDatabase()
+      const { makeScratch } = txDatabase
+      if (makeScratch == null) throw new Error('No scratch database')
+      let opened = 0
+      let closed = 0
+      txDatabase.makeScratch = async () => {
+        const scratch = await makeScratch()
+        const { close } = scratch
+        ++opened
+        scratch.close = async () => {
+          ++closed
+          await close()
+        }
+        return scratch
+      }
+      const engine = await makeEngine(txDatabase)
+      if (engine.sweepPrivateKeys == null) throw new Error('No sweep')
+      const outcome = await engine
+        .sweepPrivateKeys({
+          tokenId: null,
+          privateKeys: ['not a key'],
+          spendTargets: []
+        })
+        .then(
+          () => 'swept',
+          (error: unknown) => String(error)
+        )
+      // The key is what stopped it, so the scratch database was in use:
+      expect(outcome).to.match(/base58/i)
+      expect({ opened, closed }).to.deep.equal({ opened: 1, closed: 1 })
+
+      // Stopping the engine does not close it a second time:
+      await engine.killEngine()
+      expect(closed).to.equal(1)
+    })
+  })
+
   describe('address sync', function () {
     type CommonParams = Parameters<typeof processAddressForTransactions>[0]
 
@@ -532,10 +903,14 @@ describe('own-spend guards in the engine', function () {
 
     /** Runs one address query that reports the given transactions */
     const syncAddress = async (
-      reports: JsonObject[]
+      reports: JsonObject[],
+      opts: {
+        totalPages?: number
+        duringQuery?: (dataLayer: DataLayer) => Promise<void>
+      } = {}
     ): Promise<{ dataLayer: DataLayer; warnings: string[] }> => {
-      const disklet = await makeWalletDisklet()
-      const dataLayer = await makeDataLayer({ disklet })
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
       await dataLayer.saveUtxo(ownUtxo())
 
       const warnings: string[] = []
@@ -553,17 +928,22 @@ describe('own-spend guards in the engine', function () {
         serverStates: {
           // The query resolves at once with the report:
           addressQueryTask: async function* () {
+            await opts.duringQuery?.(dataLayer)
             return {
               transactions: reports,
               txs: reports.length,
               unconfirmedTxs: reports.length,
               // More pages to come, so the pass stops after saving this one:
-              totalPages: 2
+              totalPages: opts.totalPages ?? 2
             }
           }
         },
         taskCache: { addressForTransactionsCache: {} },
+        electrumHistoryAddresses: new Set(),
+        lock: new AwaitLock(),
+        updateProgressRatio: noOp,
         updateSeenTxCheckpoint: noOp,
+        walletFormats: [],
         walletInfo: { id: WALLET_ID },
         walletTools
       }

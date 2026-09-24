@@ -3,7 +3,7 @@ import { lt } from 'biggystring'
 import BN from 'bn.js'
 import { EdgeTransaction, JsonObject } from 'edge-core-js/types'
 
-import { PluginInfo } from '../../../plugin/types'
+import { AddressPath, PluginInfo } from '../../../plugin/types'
 import { UtxoTxOtherParams } from '../../engine/types'
 import { UtxoWalletTools } from '../../engine/UtxoWalletTools'
 import { DataLayer } from '../DataLayer'
@@ -50,6 +50,47 @@ export const fromEdgeTransaction = (tx: EdgeTransaction): TransactionData => {
   }
 }
 
+/** The scripts of the outputs that pay this wallet. */
+const listOurOutputScripts = (tx: TransactionData): string[] =>
+  tx.ourOuts.map(out => tx.outputs[parseInt(out)].scriptPubkey)
+
+/** This wallet's own addresses that a transaction paid. */
+export const getOurReceiveAddresses = (
+  tx: TransactionData,
+  /** The derivation path of each known script. */
+  paths: Map<string, AddressPath>,
+  walletTools: Pick<UtxoWalletTools, 'scriptPubkeyToAddress'>
+): string[] => {
+  const out: string[] = []
+  for (const scriptPubkey of listOurOutputScripts(tx)) {
+    const changePath = paths.get(scriptPubkey)
+    if (changePath == null) continue
+    const { address } = walletTools.scriptPubkeyToAddress({
+      changePath,
+      scriptPubkey
+    })
+    out.push(address)
+  }
+  return out
+}
+
+/** The fee rate a transaction paid, or undefined if its hex will not parse. */
+export const getFeeRateUsed = (tx: TransactionData): JsonObject | undefined => {
+  try {
+    const vBytes = Transaction.fromHex(tx.hex).virtualSize()
+    // feeRate must be of a number type (limited to 53 bits)
+    const feeRate: number = new BN(tx.fees, 10)
+      .div(new BN(vBytes, 10))
+      .toNumber()
+    // GUI repo uses satPerVByte rather than satPerByte defined in customFeeTemplate
+    return { satPerVByte: feeRate }
+  } catch (error: unknown) {
+    // Some chains have transaction formats this parser does not know, and the
+    // fee rate is optional:
+    return undefined
+  }
+}
+
 interface ToEdgeTransactionArgs {
   walletId: string
   tx: TransactionData
@@ -63,40 +104,19 @@ export const toEdgeTransaction = async (
 ): Promise<EdgeTransaction> => {
   const { tx, dataLayer, walletTools, pluginInfo, walletId } = args
   const { currencyInfo } = pluginInfo
-  const ourReceiveAddresses: string[] = []
-  for (const out of tx.ourOuts) {
-    const { scriptPubkey } = tx.outputs[parseInt(out)]
-    const address = await dataLayer.fetchAddress(scriptPubkey)
-
-    if (address?.path != null) {
-      const { address: addrStr } = walletTools.scriptPubkeyToAddress({
-        changePath: address.path,
-        scriptPubkey
-      })
-      ourReceiveAddresses.push(addrStr)
-    }
+  const scriptPubkeys = listOurOutputScripts(tx)
+  const addresses = await dataLayer.fetchAddresses(scriptPubkeys)
+  const paths = new Map<string, AddressPath>()
+  for (const address of addresses) {
+    if (address?.path != null) paths.set(address.scriptPubkey, address.path)
   }
-
-  let feeRateUsed: JsonObject | undefined
-  try {
-    const altcoinTx = Transaction.fromHex(tx.hex)
-    const vBytes = altcoinTx.virtualSize()
-    // feeRate must be of a number type (limited to 53 bits)
-    const feeRate: number = new BN(tx.fees, 10)
-      .div(new BN(vBytes, 10))
-      .toNumber()
-    feeRateUsed = {
-      // GUI repo uses satPerVByte rather than satPerByte defined in customFeeTemplate
-      satPerVByte: feeRate
-    }
-  } catch (e) {}
 
   return {
     blockHeight: tx.blockHeight,
     confirmations: tx.confirmations,
     currencyCode: currencyInfo.currencyCode,
     date: tx.date,
-    feeRateUsed,
+    feeRateUsed: getFeeRateUsed(tx),
     isSend: lt(tx.ourAmount, '0'),
     memos: [],
     nativeAmount: tx.ourAmount,
@@ -107,7 +127,7 @@ export const toEdgeTransaction = async (
         nativeAmount: tx.fees
       }
     ],
-    ourReceiveAddresses,
+    ourReceiveAddresses: getOurReceiveAddresses(tx, paths, walletTools),
     signedTx: tx.hex,
     tokenId: null,
     txid: tx.txid,
