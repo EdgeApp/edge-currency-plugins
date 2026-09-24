@@ -2,6 +2,7 @@ import { Disklet } from 'disklet'
 import { EdgeIo, EdgeLog } from 'edge-core-js/types'
 import { makeMemlet } from 'memlet'
 
+import { sanitizeServerUri } from '../../util/sanitizeServerUri'
 import { ServerHealth } from '../utxobased/engine/ServerStates'
 import { UtxoUserSettings } from '../utxobased/engine/types'
 import { UtxoEngineProcessor } from '../utxobased/engine/UtxoEngineProcessor'
@@ -111,19 +112,6 @@ export interface PluginState {
 export function makePluginState(settings: PluginStateSettings): PluginState {
   const { defaultSettings, log, pluginDisklet, pluginId } = settings
 
-  const sanitizeServerUri = (uri: string): string => {
-    // `dumpData()` is often copied into support logs.
-    // Strip anything that might accidentally contain credentials/tokens.
-    // Keep scheme/host/path, but drop username/password + query/hash.
-    // Avoid using the global `URL` class since it is not guaranteed to exist
-    // in all runtime environments.
-    const noQueryHash = uri.split(/[?#]/)[0]
-    return noQueryHash.replace(
-      /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@/]*@)(.*)$/,
-      '$1$3'
-    )
-  }
-
   const sanitizeServerList = (serverList: ServerList): JsonObject => {
     const out: JsonObject = {}
 
@@ -220,7 +208,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     }
 
     const servers = Object.keys(instance.infoPayload.blockbookServers)
-    log.warn(`info server list`, servers)
+    log(`info server list`, servers.map(sanitizeServerUri))
 
     return servers
   }
@@ -285,7 +273,11 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     quarantineServer(uri: string, durationMs = SERVER_QUARANTINE_MS): void {
-      log.warn(`${pluginId} - quarantining ${uri} for ${durationMs}ms`)
+      log.warn(
+        `${pluginId} - quarantining ${sanitizeServerUri(
+          uri
+        )} for ${durationMs}ms`
+      )
       quarantineExpiry.set(uri, Date.now() + durationMs)
     },
 

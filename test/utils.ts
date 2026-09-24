@@ -93,6 +93,26 @@ export const makeFakeLog = (): EdgeLog => {
   return fakeLog
 }
 
+/** A log that keeps each line with its level, for asserting on both. */
+export const makeRecordingLog = (): {
+  log: EdgeLog
+  lines: Array<{ level: 'info' | 'warn' | 'error'; text: string }>
+} => {
+  const lines: Array<{ level: 'info' | 'warn' | 'error'; text: string }> = []
+  const record = (level: 'info' | 'warn' | 'error') => (
+    ...args: unknown[]
+  ): void => {
+    lines.push({ level, text: args.map(String).join(' ') })
+  }
+  const log = Object.assign(record('info'), {
+    breadcrumb: () => {},
+    crash: () => {},
+    warn: record('warn'),
+    error: record('error')
+  })
+  return { log, lines }
+}
+
 interface FakeIoConfig {
   disklet?: Disklet
 }

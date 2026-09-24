@@ -4,13 +4,58 @@ import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
 import { ServerScores } from '../../../src/common/plugin/ServerScores'
-import { makeFakeLog } from '../../utils'
+import { makeFakeLog, makeRecordingLog } from '../../utils'
 
 describe(`ServerScores`, function () {
   const testLog = makeFakeLog()
   const callback = (_: string): void => {
     return
   }
+
+  it('logs no server password', function () {
+    const { log, lines } = makeRecordingLog()
+    const serverUrl = 'wss://user:hunter2@custom.test/ws?token=sesame'
+    const servers = {
+      [serverUrl]: {
+        serverUrl,
+        serverScore: 500,
+        responseTime: 10,
+        numResponseTimes: 20
+      }
+    }
+    const scores = new ServerScores({ log, onDirtyServer: callback })
+    scores.serverScoresLoad(servers, [serverUrl])
+    scores.serverScoreUp(servers, serverUrl, 100)
+    scores.serverScoreDown(servers, serverUrl)
+    scores.lastScoreUpTime = 0
+    scores.serverScoreDown(servers, serverUrl)
+    scores.printServers(servers)
+    const text = lines.map(line => line.text).join('\n')
+    assert.include(text, 'wss://custom.test: score DOWN to')
+    assert.include(text, 'wss://custom.test: score DOWN cancelled')
+    assert.match(text, /ServerInfo .* wss:\/\/custom\.test$/m)
+    assert.notInclude(text, 'hunter2')
+    assert.notInclude(text, 'sesame')
+  })
+
+  // Every wallet reports each answered ping, so a line each floods the log:
+  it('logs nothing when a server answers', function () {
+    const { log, lines } = makeRecordingLog()
+    const servers = {
+      server1: {
+        serverUrl: 'server1',
+        serverScore: 0,
+        responseTime: 10,
+        numResponseTimes: 20
+      }
+    }
+    const scores = new ServerScores({ log, onDirtyServer: callback })
+    scores.serverScoresLoad(servers, ['server1'])
+    lines.length = 0
+    scores.serverScoreUp(servers, 'server1', 100)
+    assert.equal(servers.server1.serverScore, 1)
+    assert.deepEqual(lines, [])
+  })
 
   it('Score only', function () {
     const diskServerCache = {
