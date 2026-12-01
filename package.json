@@ -31,7 +31,7 @@
     "precommit": "lint-staged && npm-run-all types test",
     "prepare": "husky install && patch-package && npm-run-all clean lib types webpack",
     "start": "webpack serve",
-    "test": "mocha",
+    "test": "mocha && node -r sucrase/register --test Masonfile.test.ts",
     "types": "tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-plugins dist",
     "verify": "npm-run-all prepare lint types test"
