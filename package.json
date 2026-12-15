@@ -33,7 +33,7 @@
     "start": "webpack serve",
     "test": "mocha && node -r sucrase/register --test Masonfile.test.ts",
     "types.masonfile": "node node_modules/typescript-masonfile/bin/tsc -p tsconfig.masonfile.json",
-    "types": "tsc",
+    "types": "node node_modules/typescript/bin/tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-plugins dist",
     "verify": "npm-run-all prepare lint types test"
   },
