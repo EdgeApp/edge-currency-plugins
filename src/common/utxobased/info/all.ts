@@ -74,6 +74,7 @@ export const all = [
   feathercoin,
   groestlcoin,
   litecoin,
+  mazacoin,
   pivx,
   qtum,
   ravencoin,
