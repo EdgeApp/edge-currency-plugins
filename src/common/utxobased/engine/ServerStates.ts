@@ -349,37 +349,48 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
   let reconnectTimer: ReturnType<typeof setTimeout> = setTimeout(() => {
     return
   }, 0)
-  const socketEmitter = new SocketEmitter()
 
-  // set server specific event emitters
-  socketEmitter.on(SocketEvent.CONNECTION_OPEN, (uri: string) => {
-    reconnectCounter = 0
-    log(`${uri} ** Connected **`)
-  })
-  socketEmitter.on(
-    SocketEvent.CONNECTION_CLOSE,
-    (uri: string, error?: Error) => {
-      removeItem(serverStatesCache, uri)
+  /**
+   * Makes the event emitter for one server connection. `isCurrent` says
+   * whether that connection is still the one cached for its server.
+   */
+  const makeSocketEmitter = (isCurrent: () => boolean): SocketEmitter => {
+    const socketEmitter = new SocketEmitter()
+    socketEmitter.on(SocketEvent.CONNECTION_OPEN, (uri: string) => {
+      reconnectCounter = 0
+      log(`${uri} ** Connected **`)
+    })
+    socketEmitter.on(
+      SocketEvent.CONNECTION_CLOSE,
+      (uri: string, error?: Error) => {
+        // A connection that stop() or a drop already let go closes some time
+        // later, by which point a refill may have cached a new connection to
+        // the same server. Removing that one would leave its socket open
+        // with nothing left to close it:
+        if (!isCurrent()) return
+        removeItem(serverStatesCache, uri)
 
-      const msg =
-        error != null ? ` !! Connection ERROR !! ${error.message}` : ''
-      log(`${uri} onClose ${msg}`)
-      if (error != null) {
-        pluginState.serverScoreDown(uri)
+        const msg =
+          error != null ? ` !! Connection ERROR !! ${error.message}` : ''
+        log(`${uri} onClose ${msg}`)
+        if (error != null) {
+          pluginState.serverScoreDown(uri)
+        }
+        reconnect()
       }
-      reconnect()
-    }
-  )
-  socketEmitter.on(
-    SocketEvent.CONNECTION_TIMER,
-    (uri: string, queryDate: number) => {
-      const queryTime = Date.now() - queryDate
-      log(`${uri} returned healthCheck in ${queryTime}ms`)
-      pluginState.serverScoreUp(uri, queryTime)
-      // Periodic probe, once per keepalive:
-      checkServerHealth(uri)
-    }
-  )
+    )
+    socketEmitter.on(
+      SocketEvent.CONNECTION_TIMER,
+      (uri: string, queryDate: number) => {
+        const queryTime = Date.now() - queryDate
+        log(`${uri} returned healthCheck in ${queryTime}ms`)
+        pluginState.serverScoreUp(uri, queryTime)
+        // Periodic probe, once per keepalive:
+        checkServerHealth(uri)
+      }
+    )
+    return socketEmitter
+  }
   engineEmitter.on(
     EngineEvent.NEW_ADDRESS_TRANSACTION,
     (uri: string, newTx: SubscribeAddressResponse) => {
@@ -476,6 +487,9 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
 
       // Blockbook instance variable
       let blockbook: Blockbook
+      const socketEmitter = makeSocketEmitter(
+        () => serverStatesCache[uri]?.blockbook === blockbook
+      )
 
       // Queue space callback
       async function* taskGeneratorFn(): AsyncGenerator<
@@ -900,12 +914,17 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       log(`stopping server states`)
       removeIdFromQueue(walletInfo.id)
       clearTimeout(reconnectTimer)
+      // Empty the cache before the first await. A start() and refill may
+      // run while the disconnects finish, and the connections they cache
+      // under the same servers must stay:
+      const blockbooks = Object.values(serverStatesCache).map(
+        serverState => serverState.blockbook
+      )
       for (const uri of Object.keys(serverStatesCache)) {
-        const serverState = serverStatesCache[uri]
-        const { blockbook } = serverState
-        if (blockbook == null) continue
-        await blockbook.disconnect()
         removeItem(serverStatesCache, uri)
+      }
+      for (const blockbook of blockbooks) {
+        await blockbook.disconnect()
       }
     },
 

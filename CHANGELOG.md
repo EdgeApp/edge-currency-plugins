@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Server sockets staying open after a logout or a server settings change.
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.
