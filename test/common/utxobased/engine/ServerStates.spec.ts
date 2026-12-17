@@ -1230,3 +1230,47 @@ describe('ServerStates health probe over time', function () {
     expect(quarantined).to.deep.equal([])
   })
 })
+
+describe('ServerStates.stop', function () {
+  this.timeout(5000)
+
+  const HELD_PORT = 8560
+  let websocketServer: WS.Server
+  let handshakes: Array<(accept: boolean) => void>
+
+  beforeEach(async () => {
+    handshakes = []
+    // Hold every handshake until the test releases it, so the client
+    // socket stays in its connecting state for as long as the test needs:
+    websocketServer = new WS.Server({
+      port: HELD_PORT,
+      verifyClient: (_info, done) => {
+        handshakes.push(done)
+      }
+    })
+    await new Promise<void>(resolve =>
+      websocketServer.on('listening', () => {
+        resolve()
+      })
+    )
+  })
+
+  afterEach(async () => {
+    await new Promise<void>(resolve => websocketServer.close(() => resolve()))
+  })
+
+  it('closes a server connection that is still opening', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+    serverStates.refillServers()
+    await waitFor(() => handshakes.length > 0)
+
+    // Logging out stops the engine while this connection is still opening:
+    serverStates.stop()
+    for (const done of handshakes) done(true)
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(websocketServer.clients.size).to.equal(0)
+  })
+})

@@ -167,6 +167,51 @@ describe('Blockbook notifications tests with dummy server', function () {
   })
 })
 
+describe('Blockbook disconnect before the socket opens', function () {
+  let websocketServer: WS.Server
+
+  beforeEach(async () => {
+    websocketServer = new WS.Server({ port: 8557 })
+    await new Promise<void>(resolve =>
+      websocketServer.on('listening', () => {
+        resolve()
+      })
+    )
+  })
+
+  afterEach(async () => {
+    await new Promise<void>(resolve => websocketServer.close(() => resolve()))
+  })
+
+  it('closes a socket that is still connecting', async () => {
+    async function* taskGeneratorFn(
+      _uri: string
+    ): AsyncGenerator<WsTask<unknown> | boolean> {
+      return false
+    }
+    const blockbook = makeBlockbook({
+      connectionUri: 'ws://localhost:8557',
+      engineEmitter: new EngineEmitter(),
+      initOptions: {},
+      log: makeFakeLog(),
+      taskGeneratorFn,
+      socketEmitter: new SocketEmitter(),
+      walletId: ''
+    })
+
+    // An engine stopped while its server is still connecting, such as at
+    // logout, must not leave that connection open behind it:
+    blockbook.connect().catch((error: unknown) => {
+      expect.fail(String(error))
+    })
+    await blockbook.disconnect()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(websocketServer.clients.size).to.equal(0)
+    expect(blockbook.isConnected).to.equal(false)
+  })
+})
+
 // These tests talk to a live Blockbook server, so they only run on request:
 // LIVE_NETWORK_TESTS=1 npm test
 const describeLive =
