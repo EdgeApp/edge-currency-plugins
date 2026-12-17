@@ -1273,4 +1273,38 @@ describe('ServerStates.stop', function () {
 
     expect(websocketServer.clients.size).to.equal(0)
   })
+
+  it('opens nothing for a refill that comes after the stop', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+
+    // The engine starts, then a logout stops it while its addresses are
+    // still loading. The refill that start was going to run comes after:
+    serverStates.start()
+    serverStates.stop()
+    serverStates.refillServers()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(handshakes.length).to.equal(0)
+    expect(serverStates.getServerState(`ws://localhost:${HELD_PORT}`)).to.equal(
+      undefined
+    )
+  })
+
+  it('opens connections again once started after a stop', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+    serverStates.stop()
+
+    serverStates.start()
+    serverStates.refillServers()
+    try {
+      await waitFor(() => handshakes.length > 0)
+    } finally {
+      serverStates.stop()
+      for (const done of handshakes) done(false)
+    }
+  })
 })

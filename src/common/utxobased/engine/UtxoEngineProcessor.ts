@@ -453,6 +453,9 @@ export function makeUtxoEngineProcessor(
       progressByScriptPubkey.clear()
       processedPercent = 0
 
+      // Before the wait on run(), so a stop() during that wait (a logout
+      // while the addresses load) leaves the refill below with nothing to do:
+      serverStates.start()
       await run()
       serverStates.refillServers()
     },

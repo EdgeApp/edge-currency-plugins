@@ -167,6 +167,9 @@ export async function makeUtxoEngine(
     walletInfo
   })
 
+  // Between startEngine and killEngine:
+  let engineOn = false
+
   const engine: EdgeCurrencyEngine = {
     async accelerate(edgeTx: EdgeTransaction): Promise<EdgeTransaction | null> {
       const { canReplaceByFee = false } = currencyInfo
@@ -441,6 +444,7 @@ export async function makeUtxoEngine(
     },
 
     async startEngine(): Promise<void> {
+      engineOn = true
       emitter.emit(
         EngineEvent.WALLET_BALANCE_CHANGED,
         currencyInfo.currencyCode,
@@ -449,10 +453,18 @@ export async function makeUtxoEngine(
 
       pluginState.addEngine(engineProcessor)
       await fees.start()
+      // A logout can kill the engine while the fees load. Starting the
+      // processor after that would open server connections for an engine
+      // nothing will stop again:
+      if (!engineOn) {
+        fees.stop()
+        return
+      }
       await engineProcessor.start()
     },
 
     async killEngine(): Promise<void> {
+      engineOn = false
       await engineProcessor.stop()
       fees.stop()
       pluginState.removeEngine(engineProcessor)
