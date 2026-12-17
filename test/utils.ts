@@ -93,6 +93,31 @@ export const makeFakeLog = (): EdgeLog => {
   return fakeLog
 }
 
+/**
+ * A log that keeps every line, so a test can check what reaches it.
+ */
+export const makeCaptureLog = (): { log: EdgeLog; lines: string[] } => {
+  const lines: string[] = []
+  const capture = (...args: unknown[]): void => {
+    lines.push(
+      args
+        .map(arg =>
+          typeof arg === 'string' || arg instanceof Error
+            ? String(arg)
+            : JSON.stringify(arg)
+        )
+        .join(' ')
+    )
+  }
+  const log: EdgeLog = Object.assign(capture.bind(null), {
+    breadcrumb: capture,
+    crash: capture,
+    error: capture,
+    warn: capture
+  })
+  return { log, lines }
+}
+
 interface FakeIoConfig {
   disklet?: Disklet
 }

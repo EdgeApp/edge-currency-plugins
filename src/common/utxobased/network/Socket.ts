@@ -152,7 +152,6 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const disconnect = (): void => {
-    log.warn('disconnecting from socket', uri)
     clearTimeout(timer)
     connected = false
     if (socket != null) socket.disconnect()
