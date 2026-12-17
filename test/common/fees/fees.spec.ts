@@ -52,5 +52,36 @@ describe('fees', function () {
       // be sure to stop after start, test will hang otherwise
       fees.stop()
     })
+
+    it('leaves no update running after a stop and a second start', async () => {
+      const pluginInfo = makeFakePluginInfo()
+      pluginInfo.engineInfo.feeUpdateInterval = 10
+      pluginInfo.engineInfo.mempoolSpaceFeeInfoServer = 'https://fees.test'
+      let fetches = 0
+      const restarted = await makeFees({
+        disklet: makeMemoryDisklet(),
+        pluginInfo,
+        io: {
+          ...fakeIo,
+          fetch: async (uri, opts) => {
+            fetches++
+            return await fakeIo.fetch(uri, opts)
+          }
+        },
+        log: fakeLog
+      })
+
+      // A logout and a login while the first start is still fetching:
+      const first = restarted.start()
+      restarted.stop()
+      const second = restarted.start()
+      await Promise.all([first, second])
+      restarted.stop()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      const settled = fetches
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      expect(fetches).to.equal(settled)
+    })
   })
 })

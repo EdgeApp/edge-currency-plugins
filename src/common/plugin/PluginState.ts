@@ -411,6 +411,9 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
       await saveServerCache()
       await instance.refreshServers(newSettings.blockbookServers)
       for (const engine of enginesToBeStarted) {
+        // A logout during the waits above removes its engine. Starting that
+        // engine again would open connections nothing will stop:
+        if (!engines.includes(engine)) continue
         await engine.start()
       }
     }

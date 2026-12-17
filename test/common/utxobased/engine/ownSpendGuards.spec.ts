@@ -532,8 +532,16 @@ describe('own-spend guards in the engine', function () {
 
     /** Runs one address query that reports the given transactions */
     const syncAddress = async (
-      reports: JsonObject[]
-    ): Promise<{ dataLayer: DataLayer; warnings: string[] }> => {
+      reports: JsonObject[],
+      opts: { stopOnWarning?: boolean } = {}
+    ): Promise<{
+      checkpoints: number
+      dataLayer: DataLayer
+      finished: unknown
+      warnings: string[]
+    }> => {
+      let checkpoints = 0
+      let isStopped = false
       const disklet = await makeWalletDisklet()
       const dataLayer = await makeDataLayer({ disklet })
       await dataLayer.saveUtxo(ownUtxo())
@@ -544,9 +552,13 @@ describe('own-spend guards in the engine', function () {
         dataLayer,
         emitter: { emit: noOp },
         log: Object.assign(noOp, {
-          warn: (message: string) => warnings.push(message),
+          warn: (message: string) => {
+            warnings.push(message)
+            if (opts.stopOnWarning === true) isStopped = true
+          },
           error: noOp
         }),
+        makeStaleCheck: () => () => isStopped,
         maxSeenTxBlockHeight: 0,
         pluginInfo: bitcoin,
         seenTxCheckpoint: () => undefined,
@@ -563,7 +575,9 @@ describe('own-spend guards in the engine', function () {
           }
         },
         taskCache: { addressForTransactionsCache: {} },
-        updateSeenTxCheckpoint: noOp,
+        updateSeenTxCheckpoint: () => {
+          checkpoints++
+        },
         walletInfo: { id: WALLET_ID },
         walletTools
       }
@@ -581,8 +595,7 @@ describe('own-spend guards in the engine', function () {
       )
       let step = await task.next()
       while (step.done !== true) step = await task.next()
-      expect(step.value).to.equal(true)
-      return { dataLayer, warnings }
+      return { checkpoints, dataLayer, finished: step.value, warnings }
     }
 
     const isStored = async (
@@ -597,9 +610,11 @@ describe('own-spend guards in the engine', function () {
 
     it('records an unconfirmed spend the wallet signed', async function () {
       const hex = await makeOwnSpendHex()
-      const { dataLayer, warnings } = await syncAddress([
+      const { checkpoints, dataLayer, finished, warnings } = await syncAddress([
         reportFor(hex, { blockHeight: 0 })
       ])
+      expect(finished).to.equal(true)
+      expect(checkpoints).to.equal(1)
       expect(await isStored(dataLayer, hex)).to.equal(true)
       expect(warnings).to.deep.equal([])
     })
@@ -612,6 +627,17 @@ describe('own-spend guards in the engine', function () {
       expect(await isStored(dataLayer, hex)).to.equal(false)
       expect(warnings.length).to.equal(1)
       expect(warnings[0]).to.match(/Ignoring unconfirmed transaction/)
+    })
+
+    it('moves no checkpoint when stopped at the last transaction', async function () {
+      const hex = makeSpendHex({ signed: false })
+      const { checkpoints, finished, warnings } = await syncAddress(
+        [reportFor(hex, { blockHeight: 0 })],
+        { stopOnWarning: true }
+      )
+      expect(warnings.length).to.equal(1)
+      expect(finished).to.equal(false)
+      expect(checkpoints).to.equal(0)
     })
 
     it('records a confirmed spend without checking it', async function () {

@@ -44,7 +44,10 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
   )
   // The last time the fees were updated
   let timestamp = 0
-  let vendorIntervalId: NodeJS.Timeout
+  let vendorIntervalId: NodeJS.Timeout | undefined
+  // Moves on every start and stop, so a start that was still fetching when
+  // either happened leaves the interval alone:
+  let generation = 0
 
   const updateVendorFees = async (): Promise<void> => {
     if (Date.now() - timestamp <= engineInfo.feeUpdateInterval) return
@@ -62,6 +65,7 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
 
   return {
     async start(): Promise<void> {
+      const startGeneration = ++generation
       const edgeFees = await fetchFees({
         ...common,
         uri: `${INFO_SERVER_URI}/v1/networkFees/${currencyInfo.pluginId}`,
@@ -69,6 +73,8 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
       })
       Object.assign(feeInfo, edgeFees)
       await updateVendorFees()
+      if (startGeneration !== generation) return
+      if (vendorIntervalId != null) clearInterval(vendorIntervalId)
       vendorIntervalId = setInterval(
         // eslint-disable-next-line @typescript-eslint/no-misused-promises
         updateVendorFees,
@@ -77,7 +83,9 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
     },
 
     stop(): void {
-      clearInterval(vendorIntervalId)
+      generation++
+      if (vendorIntervalId != null) clearInterval(vendorIntervalId)
+      vendorIntervalId = undefined
     },
 
     async clearCache(): Promise<void> {

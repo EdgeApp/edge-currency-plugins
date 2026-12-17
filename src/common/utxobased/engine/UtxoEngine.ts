@@ -167,6 +167,10 @@ export async function makeUtxoEngine(
     walletInfo
   })
 
+  // Counts the kills. A start or resync that was still waiting when the engine
+  // was killed sees the count move and leaves the engine off:
+  let killCount = 0
+
   const engine: EdgeCurrencyEngine = {
     async accelerate(edgeTx: EdgeTransaction): Promise<EdgeTransaction | null> {
       const { canReplaceByFee = false } = currencyInfo
@@ -441,6 +445,7 @@ export async function makeUtxoEngine(
     },
 
     async startEngine(): Promise<void> {
+      const startKillCount = killCount
       emitter.emit(
         EngineEvent.WALLET_BALANCE_CHANGED,
         currencyInfo.currencyCode,
@@ -449,13 +454,18 @@ export async function makeUtxoEngine(
 
       pluginState.addEngine(engineProcessor)
       await fees.start()
+      // A logout can kill the engine while the fees load. Starting the
+      // processor after that would open server connections for an engine
+      // nothing will stop again:
+      if (startKillCount !== killCount) return
       await engineProcessor.start()
     },
 
     async killEngine(): Promise<void> {
-      await engineProcessor.stop()
+      killCount++
       fees.stop()
       pluginState.removeEngine(engineProcessor)
+      await engineProcessor.stop()
     },
 
     getBalance(_opts: EdgeTokenIdOptions): string {
@@ -811,8 +821,11 @@ export async function makeUtxoEngine(
     },
 
     async resyncBlockchain(): Promise<void> {
-      // Stops the engine
-      await engine.killEngine()
+      // Stops the engine. The kill counts itself before its first wait, so any
+      // later change in the count is someone else's kill:
+      const killed = engine.killEngine()
+      const resyncKillCount = killCount
+      await killed
 
       // Clear cache and state
       await dataLayer.clearAll()
@@ -823,7 +836,8 @@ export async function makeUtxoEngine(
       // Refresh the servers for the engine
       await pluginState.refreshServers()
 
-      // Restart the engine
+      // Restart the engine, unless a logout killed it during the resync:
+      if (resyncKillCount !== killCount) return
       await engine.startEngine()
     },
 

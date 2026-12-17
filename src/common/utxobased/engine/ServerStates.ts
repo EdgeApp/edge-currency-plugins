@@ -73,6 +73,12 @@ export interface ServerStates {
   setPickNextTaskCB: (
     callback: (uri: string) => AsyncGenerator<WsTask<unknown> | boolean>
   ) => void
+  /**
+   * Lets the refill open connections again after a stop. A refill on a
+   * stopped instance does nothing, so a refill that was already on its way
+   * when the engine stopped cannot reopen connections nobody will close.
+   */
+  start: () => void
   stop: () => void
   serverCanGetTx: (uri: string, txid: string) => boolean
   serverCanGetAddress: (uri: string, address: string) => boolean
@@ -430,6 +436,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
   }
 
   const doRefillServers = (): void => {
+    if (!isEngineOn) return
     const includePatterns = ['wss:', 'ws:', 'electrumwss:', 'electrumws:']
     if (serverList.length === 0) {
       serverList = pluginState.getLocalServers(NEW_CONNECTIONS, includePatterns)
@@ -827,7 +834,6 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
 
     refillServers(): void {
       log(`refilling servers...`)
-      isEngineOn = true
       pushUpdate({
         id: walletInfo.id,
         updateFunc: () => {
@@ -883,6 +889,10 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       if (serverState == null) return false
       if (serverState.addresses.has(address)) return true
       return false
+    },
+
+    start(): void {
+      isEngineOn = true
     },
 
     async stop(): Promise<void> {
