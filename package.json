@@ -67,7 +67,7 @@
     "ws": "^7.5.10"
   },
   "devDependencies": {
-    "@edge.app/mason-types": "2.8.0",
+    "@edge.app/mason-types": "2.9.1",
     "@sucrase/webpack-loader": "^2.0.0",
     "@types/base-x": "^3.0.6",
     "@types/bn.js": "^5.1.0",
