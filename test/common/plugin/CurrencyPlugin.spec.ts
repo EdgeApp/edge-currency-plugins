@@ -30,9 +30,10 @@ const assertExplorerLink = (
   assert.equal(url.protocol, 'https:')
   assert.equal(url.host, expected.host)
   assert.equal(url.pathname, expected.path)
-  for (const [name, expectedValue] of Object.entries(expected.query ?? {})) {
-    assert.equal(url.searchParams.get(name), expectedValue)
-  }
+  assert.deepEqual(
+    Array.from(url.searchParams.entries()),
+    Object.entries(expected.query ?? {})
+  )
 }
 
 describe('currencyPlugins.spec', () => {

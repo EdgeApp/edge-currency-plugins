@@ -189,12 +189,16 @@ export const groestlcoin: FixtureType = {
       address: '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
       addressLink: {
         host: 'blockchair.com',
-        path: '/groestlcoin/address/3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy'
+        path: '/groestlcoin/address/3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
+        // The plugin's template ends in '?from=edgeapp?from=edgeapp', a typo
+        // that leaves the address in the link intact
+        query: { from: 'edgeapp?from=edgeapp' }
       },
       txid,
       transactionLink: {
         host: 'blockchair.com',
-        path: `/groestlcoin/transaction/${txid}`
+        path: `/groestlcoin/transaction/${txid}`,
+        query: { from: 'edgeapp' }
       }
     }
   },
