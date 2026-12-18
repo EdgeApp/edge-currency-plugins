@@ -6,7 +6,6 @@ import {
   EdgeCorePlugin,
   EdgeCorePluginOptions,
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   makeFakeIo
@@ -14,28 +13,12 @@ import {
 import { after, before, describe, it } from 'mocha'
 
 import edgeCorePlugins from '../../../src/index'
-import { noOp, testLog } from '../../util/testLog'
+import { noOpCallbacks, testLog } from '../../util/testLog'
 import { makeFakeNativeIo } from '../../utils'
 import { ExplorerLink } from './CurrencyPlugin.fixtures/common'
 import { fixtures } from './CurrencyPlugin.fixtures/index'
 
 chai.use(chaiAsPromised)
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 const assertExplorerLink = (
   template: string,
@@ -352,7 +335,7 @@ describe('currencyPlugins.spec', () => {
             id: '!'
           },
           {
-            callbacks,
+            callbacks: noOpCallbacks,
             log: testLog,
             walletLocalDisklet: makeMemoryDisklet(),
             walletLocalEncryptedDisklet: makeMemoryDisklet(),
