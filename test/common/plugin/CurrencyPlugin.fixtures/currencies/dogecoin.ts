@@ -2,7 +2,7 @@ import {
   airbitzSeeds,
   FixtureType,
   key,
-  makeFakeUtxo,
+  makeFakeTxOptions,
   mnemonics,
   txid
 } from '../common'
@@ -130,7 +130,7 @@ export const dogecoin: FixtureType = {
             nativeAmount: '10000000000' // 100 DOGE, from 2.306 DOGE
           }
         ],
-        otherParams: { txOptions: { utxos: [makeFakeUtxo('230600000')] } }
+        otherParams: { txOptions: makeFakeTxOptions('230600000') }
       }
     }
   }
