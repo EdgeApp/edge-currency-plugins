@@ -341,7 +341,7 @@ describe('currencyPlugins.spec', () => {
             walletLocalEncryptedDisklet: makeMemoryDisklet(),
             customTokens: {},
             enabledTokenIds: [],
-            userSettings: plugin.currencyInfo.defaultSettings
+            userSettings: {}
           }
         )
       })
