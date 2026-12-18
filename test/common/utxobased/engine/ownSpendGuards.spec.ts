@@ -5,7 +5,6 @@ import { Disklet, makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
 import {
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeLog,
   EdgeTransaction,
@@ -36,7 +35,7 @@ import {
   xprivToPrivateKey
 } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
-import { noOp, testLog } from '../../../util/testLog'
+import { noOp, noOpCallbacks, testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
 
 const ECPair = ECPairFactory(secp256k1)
@@ -77,22 +76,6 @@ const FLUSH_WAIT_MS = 500
 
 const snooze = async (ms: number): Promise<void> =>
   await new Promise(resolve => setTimeout(resolve, ms))
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 /** The stored record a sync would build from a reported transaction */
 const recordFromHex = (
@@ -218,7 +201,7 @@ describe('own-spend guards in the engine', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: WALLET_ID },
       {
-        callbacks,
+        callbacks: noOpCallbacks,
         log,
         walletLocalDisklet,
         walletLocalEncryptedDisklet: walletLocalDisklet,
