@@ -49,6 +49,11 @@ export function setupWS(
       )
         return
       ws.removeAllListeners()
+      // Closing a socket that has not opened yet aborts its handshake, which
+      // ws reports as an error event. This close is the one asking for that
+      // abort, so there is nothing to handle, but an error event with no
+      // listener would throw:
+      ws.on('error', () => {})
       ws.close()
     },
 

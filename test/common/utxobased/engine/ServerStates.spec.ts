@@ -1230,3 +1230,150 @@ describe('ServerStates health probe over time', function () {
     expect(quarantined).to.deep.equal([])
   })
 })
+
+describe('ServerStates.stop', function () {
+  this.timeout(5000)
+
+  const HELD_PORT = 8560
+  let websocketServer: WS.Server
+  let handshakes: Array<(accept: boolean) => void>
+
+  beforeEach(async () => {
+    handshakes = []
+    // Hold every handshake until the test releases it, so the client
+    // socket stays in its connecting state for as long as the test needs:
+    websocketServer = new WS.Server({
+      port: HELD_PORT,
+      verifyClient: (_info, done) => {
+        handshakes.push(done)
+      }
+    })
+    await new Promise<void>(resolve =>
+      websocketServer.on('listening', () => {
+        resolve()
+      })
+    )
+  })
+
+  afterEach(async () => {
+    await new Promise<void>(resolve => websocketServer.close(() => resolve()))
+  })
+
+  it('closes a server connection that is still opening', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+    serverStates.refillServers()
+    await waitFor(() => handshakes.length > 0)
+
+    // Logging out stops the engine while this connection is still opening:
+    serverStates.stop()
+    for (const done of handshakes) done(true)
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(websocketServer.clients.size).to.equal(0)
+  })
+
+  it('opens nothing for a refill that comes after the stop', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+
+    // The engine starts, then a logout stops it while its addresses are
+    // still loading. The refill that start was going to run comes after:
+    serverStates.start()
+    serverStates.stop()
+    serverStates.refillServers()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(handshakes.length).to.equal(0)
+    expect(serverStates.getServerState(`ws://localhost:${HELD_PORT}`)).to.equal(
+      undefined
+    )
+  })
+
+  it('opens connections again once started after a stop', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([`ws://localhost:${HELD_PORT}`])
+    serverStates.stop()
+
+    serverStates.start()
+    serverStates.refillServers()
+    try {
+      await waitFor(() => handshakes.length > 0)
+    } finally {
+      serverStates.stop()
+      for (const done of handshakes) done(false)
+    }
+  })
+})
+
+describe('ServerStates restart', function () {
+  this.timeout(5000)
+
+  const RESTART_PORT = 8561
+  const RESTART_URI = `ws://localhost:${RESTART_PORT}`
+  let websocketServer: WS.Server
+
+  // The Node socket path drops its listeners before it closes, so a
+  // connection it lets go never reports its close. The app's WebView socket
+  // does, which is the case under test, so give Socket a browser WebSocket:
+  // The browser socket also reads the bare WebSocket global, which Node 18
+  // lacks, so provide one when Node has none:
+  const globals = (globalThis as unknown) as {
+    window?: { WebSocket: typeof WS }
+    WebSocket?: typeof WS
+  }
+  const hasNodeWebSocket = globals.WebSocket != null
+
+  beforeEach(async () => {
+    globals.window = { WebSocket: WS }
+    if (!hasNodeWebSocket) globals.WebSocket = WS
+    websocketServer = new WS.Server({ port: RESTART_PORT })
+    await new Promise<void>(resolve =>
+      websocketServer.on('listening', () => {
+        resolve()
+      })
+    )
+  })
+
+  afterEach(async () => {
+    delete globals.window
+    if (!hasNodeWebSocket) delete globals.WebSocket
+    await new Promise<void>(resolve => websocketServer.close(() => resolve()))
+  })
+
+  it('keeps the new connection when the old one closes after a restart', async () => {
+    resetFakePluginState()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [])
+    serverStates.setServerList([RESTART_URI])
+    serverStates.refillServers()
+    await waitFor(
+      () =>
+        serverStates.getServerState(RESTART_URI)?.blockbook.isConnected === true
+    )
+    const oldBlockbook = serverStates.getServerState(RESTART_URI)?.blockbook
+
+    // A settings change stops and restarts the engine at once, so the new
+    // connection opens before the old one has finished closing:
+    serverStates.stop()
+    serverStates.start()
+    serverStates.setServerList([RESTART_URI])
+    serverStates.refillServers()
+    await waitFor(() => {
+      const blockbook = serverStates.getServerState(RESTART_URI)?.blockbook
+      return blockbook !== oldBlockbook && blockbook?.isConnected === true
+    })
+    // Once the server has let the old connection go, its close event has
+    // reached the client too:
+    await waitFor(() => websocketServer.clients.size === 1)
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(serverStates.getServerState(RESTART_URI)).not.to.equal(undefined)
+
+    // So the final stop still reaches the new connection:
+    serverStates.stop()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(websocketServer.clients.size).to.equal(0)
+  })
+})

@@ -148,8 +148,10 @@ export function makeBlockbook(config: BlockbookConfig): Blockbook {
       log(
         `disconnecting from blockbook socket with uri ${connectionUri}, currently connected: ${instance.isConnected}`
       )
-      if (!instance.isConnected) return
-
+      // Close the socket even when it has not opened yet. A socket still
+      // connecting when its engine stops (at logout, for one) would
+      // otherwise open afterwards and stay open, holding a WebSocket that
+      // nothing uses.
       socket.disconnect()
       instance.isConnected = false
     },
