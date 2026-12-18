@@ -275,6 +275,9 @@ export const digibyte: FixtureType = {
   },
   emptyWallet: {
     receiveAddress: {
+      // The case expects a P2PKH address on page three, but a bip49 wallet holds
+      // no bip44 key and has none. legacyAddress is publicAddress re-encoded with
+      // the old P2SH version byte.
       '#737206 receive address of a new wallet': {
         publicAddress: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
         segwitAddress: 'dgb1qp8lpdw0cd7jd856y7l89m3z7f5z846jyh22fpn',
