@@ -45,6 +45,8 @@ export const bitcoincash: FixtureType = {
         metadata: {}
       }
     ],
+    // The app warns about a legacy address when legacyAddress is set. The
+    // warning itself is edge-react-gui's.
     '#780188 Bitcoin legacy address': [
       '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
       {
