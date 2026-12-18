@@ -48,7 +48,9 @@ export interface FixtureType {
   // The private key's field name. Defaults to the wallet type's name + 'Key'.
   keyName?: string
 
-  // Test names start with the TestRail case id they prove, as '#781047 …'.
+  // In explorers, rejectUris and emptyWallet, test names start with the TestRail
+  // case id they prove, as '#781047 …'. A parseUri test that proves a case does
+  // the same.
   explorers?: {
     [testName: string]: {
       address: string
