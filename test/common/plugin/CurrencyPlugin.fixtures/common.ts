@@ -1,9 +1,19 @@
-import { EdgeEncodeUri, EdgeWalletInfo } from 'edge-core-js/types'
+import {
+  EdgeEncodeUri,
+  EdgeSpendInfo,
+  EdgeWalletInfo
+} from 'edge-core-js/types'
 
 import {
   EncodeUriMetadata,
   ExtendedParseUri
 } from '../../../../src/common/plugin/types'
+
+export interface ExplorerLink {
+  host: string
+  path: string
+  query?: { [key: string]: string }
+}
 
 export interface FixtureType {
   pluginId: string
@@ -29,6 +39,34 @@ export interface FixtureType {
   }
   getSplittableTypes?: {
     [walletFormat: string]: string[]
+  }
+
+  // The private key's field name. Defaults to the wallet type's name + 'Key'.
+  keyName?: string
+
+  // Test names start with the TestRail case id they prove, as '#781047 …'.
+  explorers?: {
+    [testName: string]: {
+      address: string
+      addressLink: ExplorerLink
+      txid: string
+      transactionLink: ExplorerLink
+    }
+  }
+  rejectUris?: {
+    // Each entry is [uri, expected error message]
+    [testName: string]: Array<[string, string]>
+  }
+  emptyWallet?: {
+    format?: string // Defaults to the format a new wallet gets
+    receiveAddress?: {
+      [testName: string]: {
+        publicAddress: string
+        segwitAddress?: string
+        legacyAddress?: string
+      }
+    }
+    insufficientFunds?: { [testName: string]: EdgeSpendInfo }
   }
 }
 
@@ -69,5 +107,8 @@ export const key = [
   40,
   238
 ]
+// Any transaction id will do: the explorer tests only place it in a link
+export const txid =
+  'e72cf47a324b8ed0ae66697e4435124e659ece83901f379ed2158fa2440652a0'
 export const mnemonics = [mnemonic]
 export const airbitzSeeds = ['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=']

@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const digibyte: FixtureType = {
   pluginId: 'digibyte',
@@ -49,6 +49,25 @@ export const digibyte: FixtureType = {
       'dgb1qnjf7e2a5ezft480kxzmhgg66pnzqk0aawxa06u',
       {
         publicAddress: 'dgb1qnjf7e2a5ezft480kxzmhgg66pnzqk0aawxa06u',
+        metadata: {}
+      }
+    ],
+    'receive address': [
+      'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
+      { publicAddress: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27', metadata: {} }
+    ],
+    'segwit receive address': [
+      'dgb1qp8lpdw0cd7jd856y7l89m3z7f5z846jyh22fpn',
+      {
+        publicAddress: 'dgb1qp8lpdw0cd7jd856y7l89m3z7f5z846jyh22fpn',
+        metadata: {}
+      }
+    ],
+    'legacy receive address': [
+      '3KkypHSoGNAmJvfakqTuf6kBXLGAKvVtNv',
+      {
+        publicAddress: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
+        legacyAddress: '3KkypHSoGNAmJvfakqTuf6kBXLGAKvVtNv',
         metadata: {}
       }
     ],
@@ -223,5 +242,55 @@ export const digibyte: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#780953 explorer links': {
+      address: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
+      addressLink: {
+        host: 'digiexplorer.info',
+        path: '/address/SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27'
+      },
+      txid,
+      transactionLink: { host: 'digiexplorer.info', path: `/tx/${txid}` }
+    }
+  },
+  rejectUris: {
+    '#737199 invalid addresses': [
+      // Valid addresses with the last character changed
+      ['SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP2q', 'InvalidPublicAddressError'],
+      [
+        'dgb1qp8lpdw0cd7jd856y7l89m3z7f5z846jyh22fpq',
+        'InvalidPublicAddressError'
+      ],
+      ['3KkypHSoGNAmJvfakqTuf6kBXLGAKvVtNq', 'InvalidPublicAddressError'],
+      // Malformed strings
+      ['dgb1notARealDIGIBYTEaddr', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError'],
+      // A Bitcoin address
+      [
+        'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+        'InvalidPublicAddressError'
+      ]
+    ]
+  },
+  emptyWallet: {
+    receiveAddress: {
+      '#737206 receive address of a new wallet': {
+        publicAddress: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
+        segwitAddress: 'dgb1qp8lpdw0cd7jd856y7l89m3z7f5z846jyh22fpn',
+        legacyAddress: '3KkypHSoGNAmJvfakqTuf6kBXLGAKvVtNv'
+      }
+    },
+    insufficientFunds: {
+      '#737200 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: 'SfMxvajWSq3ak4kcBAnPnNXp2bCsaddP27',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }

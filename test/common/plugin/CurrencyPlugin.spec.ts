@@ -1,23 +1,60 @@
 import { assert } from 'chai'
+import { makeMemoryDisklet } from 'disklet'
 import {
+  asMaybeInsufficientFundsError,
   EdgeCorePlugin,
   EdgeCorePluginOptions,
+  EdgeCurrencyEngine,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   makeFakeIo
 } from 'edge-core-js'
-import { before, describe, it } from 'mocha'
+import { after, before, describe, it } from 'mocha'
 
 import edgeCorePlugins from '../../../src/index'
-import { testLog } from '../../util/testLog'
+import { noOp, testLog } from '../../util/testLog'
 import { makeFakeNativeIo } from '../../utils'
+import { ExplorerLink } from './CurrencyPlugin.fixtures/common'
 import { fixtures } from './CurrencyPlugin.fixtures/index'
+
+const callbacks: EdgeCurrencyEngineCallbacks = {
+  onAddressChanged: noOp,
+  onAddressesChecked: noOp,
+  onBalanceChanged: noOp,
+  onBlockHeightChanged: noOp,
+  onNewTokens: noOp,
+  onSeenTxCheckpoint: noOp,
+  onStakingStatusChanged: noOp,
+  onTokenBalanceChanged: noOp,
+  onTransactions: noOp,
+  onTransactionsChanged: noOp,
+  onTxidsChanged: noOp,
+  onUnactivatedTokenIdsChanged: noOp,
+  onWcNewContractCall: noOp
+}
+
+const assertExplorerLink = (
+  template: string,
+  value: string,
+  expected: ExplorerLink
+): void => {
+  assert.lengthOf(template.split('%s'), 2, `one %s in ${template}`)
+  const url = new URL(template.replace('%s', value))
+  assert.equal(url.protocol, 'https:')
+  assert.equal(url.host, expected.host)
+  assert.equal(url.pathname, expected.path)
+  for (const [name, expectedValue] of Object.entries(expected.query ?? {})) {
+    assert.equal(url.searchParams.get(name), expectedValue)
+  }
+}
 
 describe('currencyPlugins.spec', () => {
   for (const fixture of fixtures) {
     const WALLET_TYPE = fixture.WALLET_TYPE
     const WALLET_FORMAT = fixture.WALLET_FORMAT
-    const keyName = WALLET_TYPE.split('wallet:')[1].split('-')[0] + 'Key'
+    const keyName =
+      fixture.keyName ?? WALLET_TYPE.split('wallet:')[1].split('-')[0] + 'Key'
 
     let tools: EdgeCurrencyTools
 
@@ -36,9 +73,7 @@ describe('currencyPlugins.spec', () => {
     }
     const factory = edgeCorePlugins[fixture.pluginId]
     if (typeof factory !== 'function') {
-      // Skip this test if the plugin is not available
-      break
-      // throw new TypeError('Bad plugin')
+      throw new TypeError(`No plugin for fixture "${fixture.pluginId}"`)
     }
     const corePlugin: EdgeCorePlugin = factory(pluginOpts)
     const plugin = corePlugin as EdgeCurrencyPlugin
@@ -226,6 +261,136 @@ describe('currencyPlugins.spec', () => {
             id: '!'
           })
           assert.deepEqual(walletTypes, getSplittableTypes[format])
+        })
+      })
+    })
+
+    describe(`Explorer links for Wallet type ${WALLET_TYPE}`, function () {
+      const explorers = fixture.explorers
+
+      if (explorers == null) return
+
+      Object.entries(explorers).forEach(([test, links]) => {
+        it(test, function () {
+          const { addressExplorer, transactionExplorer } = plugin.currencyInfo
+          assertExplorerLink(addressExplorer, links.address, links.addressLink)
+          assertExplorerLink(
+            transactionExplorer,
+            links.txid,
+            links.transactionLink
+          )
+        })
+      })
+    })
+
+    describe(`Rejected URIs for Wallet type ${WALLET_TYPE}`, function () {
+      const rejectUris = fixture.rejectUris
+
+      if (rejectUris == null) return
+
+      before('Plugin', async function () {
+        if (tools == null) {
+          tools = await plugin.makeCurrencyTools()
+        }
+      })
+
+      Object.entries(rejectUris).forEach(([test, uris]) => {
+        it(test, async function () {
+          for (const [uri, message] of uris) {
+            const promise = tools.parseUri(uri)
+            await assert.isRejected(promise)
+            await promise.catch(error =>
+              assert.equal(error.message, message, uri)
+            )
+          }
+        })
+      })
+    })
+
+    describe(`Empty wallet for Wallet type ${WALLET_TYPE}`, function () {
+      const emptyWallet = fixture.emptyWallet
+
+      if (emptyWallet == null) return
+
+      this.timeout(10000)
+
+      const {
+        format,
+        insufficientFunds = {},
+        receiveAddress = {}
+      } = emptyWallet
+      let engine: EdgeCurrencyEngine | undefined
+
+      // The engine is never started, so it contacts no server
+      const getEngine = (): EdgeCurrencyEngine => {
+        if (engine == null) throw new Error('No engine')
+        return engine
+      }
+
+      before('Engine', async function () {
+        if (tools == null) {
+          tools = await plugin.makeCurrencyTools()
+        }
+        const privateKeys = await tools.createPrivateKey(WALLET_TYPE, {
+          format
+        })
+        const publicKeys = await tools.derivePublicKey({
+          type: WALLET_TYPE,
+          keys: privateKeys,
+          id: '!'
+        })
+        engine = await plugin.makeCurrencyEngine(
+          {
+            type: WALLET_TYPE,
+            keys: { ...privateKeys, ...publicKeys },
+            id: '!'
+          },
+          {
+            callbacks,
+            log: testLog,
+            walletLocalDisklet: makeMemoryDisklet(),
+            walletLocalEncryptedDisklet: makeMemoryDisklet(),
+            customTokens: {},
+            enabledTokenIds: [],
+            userSettings: plugin.currencyInfo.defaultSettings
+          }
+        )
+      })
+
+      after('Engine', async function () {
+        await engine?.killEngine()
+      })
+
+      Object.entries(receiveAddress).forEach(([test, expected]) => {
+        it(test, async function () {
+          const {
+            publicAddress,
+            segwitAddress,
+            legacyAddress
+          } = await getEngine().getFreshAddress({ tokenId: null })
+          assert.deepEqual(
+            { publicAddress, segwitAddress, legacyAddress },
+            {
+              publicAddress: expected.publicAddress,
+              segwitAddress: expected.segwitAddress,
+              legacyAddress: expected.legacyAddress
+            }
+          )
+        })
+      })
+
+      Object.entries(insufficientFunds).forEach(([test, spendInfo]) => {
+        it(test, async function () {
+          const error: unknown = await getEngine()
+            .makeSpend(spendInfo)
+            .then(
+              () => undefined,
+              error => error
+            )
+          assert.isDefined(error, 'makeSpend did not reject')
+          const fundsError = asMaybeInsufficientFundsError(error)
+          assert.isDefined(fundsError, String(error))
+          assert.isNull(fundsError?.tokenId)
         })
       })
     })
