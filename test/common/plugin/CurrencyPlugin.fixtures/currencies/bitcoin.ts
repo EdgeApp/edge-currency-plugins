@@ -2,7 +2,7 @@ import {
   airbitzSeeds,
   FixtureType,
   key,
-  makeFakeUtxo,
+  makeFakeTxOptions,
   mnemonics,
   txid
 } from '../common'
@@ -379,7 +379,7 @@ export const bitcoin: FixtureType = {
             nativeAmount: '100000000' // 1 BTC, from 0.00086322 BTC
           }
         ],
-        otherParams: { txOptions: { utxos: [makeFakeUtxo('86322')] } }
+        otherParams: { txOptions: makeFakeTxOptions('86322') }
       }
     }
   }
