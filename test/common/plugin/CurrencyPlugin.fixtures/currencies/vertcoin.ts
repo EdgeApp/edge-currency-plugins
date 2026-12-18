@@ -114,6 +114,9 @@ export const vertcoin: FixtureType = {
   },
   emptyWallet: {
     receiveAddress: {
+      // The case expects a P2PKH address on page three, but a bip49 wallet holds
+      // no bip44 key and has none. The chain has only one P2SH version byte, so
+      // there is no legacyAddress either.
       '#737890 receive address of a new wallet': {
         publicAddress: '35eyFRbyrX8me5mAzHN4553BY6PWvjqf5N',
         segwitAddress: 'vtc1qnc69ewrhhy9cpytpjdrflswchqarqtf7syjgj8'

@@ -122,6 +122,9 @@ export const ufo: FixtureType = {
   },
   emptyWallet: {
     receiveAddress: {
+      // The case expects a P2PKH address on page three, but a bip49 wallet holds
+      // no bip44 key and has none. legacyAddress is publicAddress re-encoded with
+      // the old P2SH version byte.
       '#737870 receive address of a new wallet': {
         publicAddress: 'US68XtuAZCR4mSRAueP9rrN368y5SAjcxu',
         segwitAddress: 'uf1q8qls2m5s0y5tegc0tuynxaahq0ewc5tu468ffc',
