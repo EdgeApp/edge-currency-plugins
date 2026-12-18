@@ -12,6 +12,8 @@ import {
 export interface ExplorerLink {
   host: string
   path: string
+
+  // The whole query string, in order. A link without one leaves this out.
   query?: { [key: string]: string }
 }
 
