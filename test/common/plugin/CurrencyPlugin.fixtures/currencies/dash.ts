@@ -83,12 +83,14 @@ export const dash: FixtureType = {
       address: 'XsQZMauZDDR1kaaxRWX51j1AxGFysB6SV7',
       addressLink: {
         host: 'blockchair.com',
-        path: '/dash/address/XsQZMauZDDR1kaaxRWX51j1AxGFysB6SV7'
+        path: '/dash/address/XsQZMauZDDR1kaaxRWX51j1AxGFysB6SV7',
+        query: { from: 'edgeapp' }
       },
       txid,
       transactionLink: {
         host: 'blockchair.com',
-        path: `/dash/transaction/${txid}`
+        path: `/dash/transaction/${txid}`,
+        query: { from: 'edgeapp' }
       }
     }
   },

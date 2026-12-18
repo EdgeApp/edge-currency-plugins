@@ -86,12 +86,14 @@ export const dogecoin: FixtureType = {
       address: 'DRg84CqtWTPyvuds8qFfShLJmxoL6VDnnS',
       addressLink: {
         host: 'blockchair.com',
-        path: '/dogecoin/address/DRg84CqtWTPyvuds8qFfShLJmxoL6VDnnS'
+        path: '/dogecoin/address/DRg84CqtWTPyvuds8qFfShLJmxoL6VDnnS',
+        query: { from: 'edgeapp' }
       },
       txid,
       transactionLink: {
         host: 'blockchair.com',
-        path: `/dogecoin/transaction/${txid}`
+        path: `/dogecoin/transaction/${txid}`,
+        query: { from: 'edgeapp' }
       }
     }
   },
