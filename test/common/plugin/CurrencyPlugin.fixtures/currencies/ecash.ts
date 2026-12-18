@@ -175,12 +175,14 @@ export const ecash: FixtureType = {
   },
   explorers: {
     '#781109 explorer links': {
-      address: 'qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+      address: 'ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
       addressLink: {
         host: 'blockchair.com',
-        path: '/ecash/address/qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y'
+        path: '/ecash/address/ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y'
       },
       txid,
+      // This is the path the plugin's template has. It is not confirmed that
+      // Blockchair serves it: its other chains use /transaction/.
       transactionLink: { host: 'blockchair.com', path: `/ecash/tx/${txid}` }
     }
   },
