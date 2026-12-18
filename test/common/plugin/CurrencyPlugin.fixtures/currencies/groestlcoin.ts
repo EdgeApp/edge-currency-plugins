@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const groestlcoin: FixtureType = {
   pluginId: 'groestlcoin',
@@ -49,6 +49,17 @@ export const groestlcoin: FixtureType = {
       'grs1qyzpu545r3pelyp4kktmr3hxfhwchyqmkk5w7l5',
       {
         publicAddress: 'grs1qyzpu545r3pelyp4kktmr3hxfhwchyqmkk5w7l5',
+        metadata: {}
+      }
+    ],
+    'receive address': [
+      '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
+      { publicAddress: '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy', metadata: {} }
+    ],
+    'segwit receive address': [
+      'grs1q0s9eu8wnnlar7c3c8j0cy59v6jy4w8p7exv2l7',
+      {
+        publicAddress: 'grs1q0s9eu8wnnlar7c3c8j0cy59v6jy4w8p7exv2l7',
         metadata: {}
       }
     ],
@@ -172,5 +183,51 @@ export const groestlcoin: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#780965 explorer links': {
+      address: '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
+      addressLink: {
+        host: 'blockchair.com',
+        path: '/groestlcoin/address/3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy'
+      },
+      txid,
+      transactionLink: {
+        host: 'blockchair.com',
+        path: `/groestlcoin/transaction/${txid}`
+      }
+    }
+  },
+  rejectUris: {
+    '#737374 invalid addresses': [
+      // Valid addresses with the last character changed
+      ['3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APq', 'InvalidPublicAddressError'],
+      [
+        'grs1q0s9eu8wnnlar7c3c8j0cy59v6jy4w8p7exv2lq',
+        'InvalidPublicAddressError'
+      ],
+      // Malformed strings
+      ['grs1zzzznotvalidaddress', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError']
+    ]
+  },
+  emptyWallet: {
+    receiveAddress: {
+      '#737381 receive address of a new wallet': {
+        publicAddress: '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
+        segwitAddress: 'grs1q0s9eu8wnnlar7c3c8j0cy59v6jy4w8p7exv2l7'
+      }
+    },
+    insufficientFunds: {
+      '#737375 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: '3LFXTjKpPNp4SsfsmB5jjNDNRM5jtZ6APy',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }

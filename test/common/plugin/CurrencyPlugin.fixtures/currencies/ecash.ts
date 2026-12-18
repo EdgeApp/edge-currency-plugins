@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const ecash: FixtureType = {
   pluginId: 'ecash',
@@ -42,6 +42,21 @@ export const ecash: FixtureType = {
       'ecash:qrxcfwvkxumlnq28we8e9v0hjes45nw34gjjtvmlsw',
       {
         publicAddress: 'qrxcfwvkxumlnq28we8e9v0hjes45nw34gjjtvmlsw',
+        metadata: {}
+      }
+    ],
+    'receive address': [
+      'ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+      {
+        publicAddress: 'qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+        metadata: {}
+      }
+    ],
+    'legacy receive address': [
+      '1JpSRLZJ4aqytRrpL1UnSdUXXTtWKzYbai',
+      {
+        publicAddress: 'qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+        legacyAddress: '1JpSRLZJ4aqytRrpL1UnSdUXXTtWKzYbai',
         metadata: {}
       }
     ],
@@ -157,5 +172,48 @@ export const ecash: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#781109 explorer links': {
+      address: 'qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+      addressLink: {
+        host: 'blockchair.com',
+        path: '/ecash/address/qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y'
+      },
+      txid,
+      transactionLink: { host: 'blockchair.com', path: `/ecash/tx/${txid}` }
+    }
+  },
+  rejectUris: {
+    '#738073 invalid addresses': [
+      // Valid addresses with the last character changed
+      [
+        'ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65q',
+        'InvalidPublicAddressError'
+      ],
+      ['1JpSRLZJ4aqytRrpL1UnSdUXXTtWKzYbaq', 'InvalidPublicAddressError'],
+      // Malformed strings
+      ['ecash:zzz123notvalid', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError']
+    ]
+  },
+  emptyWallet: {
+    receiveAddress: {
+      '#738080 receive address of a new wallet': {
+        publicAddress: 'ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+        legacyAddress: '1JpSRLZJ4aqytRrpL1UnSdUXXTtWKzYbai'
+      }
+    },
+    insufficientFunds: {
+      '#738074 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: 'ecash:qrph96rzyx9gy9ugrnvsepffzwte0zqx3vgvadt65y',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }

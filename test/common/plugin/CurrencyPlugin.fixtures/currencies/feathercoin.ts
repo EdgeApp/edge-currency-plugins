@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const feathercoin: FixtureType = {
   pluginId: 'feathercoin',
@@ -196,5 +196,16 @@ export const feathercoin: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#780961 explorer links': {
+      address: '6fLKmA19ESYgg5HPq9q3UvY3EJ6HThr5DD',
+      addressLink: {
+        host: 'fsight.chain.tips',
+        path: '/address/6fLKmA19ESYgg5HPq9q3UvY3EJ6HThr5DD'
+      },
+      txid,
+      transactionLink: { host: 'fsight.chain.tips', path: `/tx/${txid}` }
+    }
   }
 }

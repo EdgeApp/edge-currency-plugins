@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const litecoin: FixtureType = {
   pluginId: 'litecoin',
@@ -42,6 +42,17 @@ export const litecoin: FixtureType = {
       'MSS1jxX7vEjHi5ujzszwTsZCnSDhkWKrBd',
       {
         publicAddress: 'MSS1jxX7vEjHi5ujzszwTsZCnSDhkWKrBd',
+        metadata: {}
+      }
+    ],
+    'receive address': [
+      'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31',
+      { publicAddress: 'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31', metadata: {} }
+    ],
+    'segwit address': [
+      'ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9',
+      {
+        publicAddress: 'ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9',
         metadata: {}
       }
     ],
@@ -283,5 +294,48 @@ export const litecoin: FixtureType = {
     bip44: ['wallet:bitcoin'],
     bip49: ['wallet:bitcoin'],
     bip84: ['wallet:bitcoin']
+  },
+  explorers: {
+    '#781073 explorer links': {
+      address: 'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31',
+      addressLink: {
+        host: 'litecoinspace.org',
+        path: '/address/LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31'
+      },
+      txid,
+      transactionLink: { host: 'litecoinspace.org', path: `/tx/${txid}` }
+    }
+  },
+  rejectUris: {
+    '#737445 invalid addresses': [
+      // Valid addresses with the last character changed
+      ['LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG3q', 'InvalidPublicAddressError'],
+      [
+        'ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4nq',
+        'InvalidPublicAddressError'
+      ],
+      // Malformed strings
+      ['ltc1qNOTAVALIDADDRESS123', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError']
+    ]
+  },
+  emptyWallet: {
+    format: 'bip44',
+    receiveAddress: {
+      '#737452 receive address of a new wallet': {
+        publicAddress: 'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31'
+      }
+    },
+    insufficientFunds: {
+      '#737446 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: 'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }
