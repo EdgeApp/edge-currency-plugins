@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const zcoin: FixtureType = {
   pluginId: 'zcoin',
@@ -44,6 +44,10 @@ export const zcoin: FixtureType = {
         publicAddress: 'ZzyfJFVqCWnzEXCDTUyhaseLW7GzCq9sA1',
         metadata: {}
       }
+    ],
+    'receive address': [
+      'a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75',
+      { publicAddress: 'a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75', metadata: {} }
     ],
     'uri address': [
       'zcoin:aL1aoLHKm8LiDT7vYRRnNgY5EhnapiJaty',
@@ -198,5 +202,43 @@ export const zcoin: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#781067 explorer links': {
+      address: 'a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75',
+      addressLink: {
+        host: 'insight.zcoin.io',
+        path: '/address/a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75'
+      },
+      txid,
+      transactionLink: { host: 'insight.zcoin.io', path: `/tx/${txid}` }
+    }
+  },
+  rejectUris: {
+    '#737351 invalid addresses': [
+      // Valid addresses with the last character changed
+      ['a3riVFFPikGNt2jL8URcFTRJrLG6eMiA7q', 'InvalidPublicAddressError'],
+      // Malformed strings
+      ['aZZZnotarealfiroaddress999', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError']
+    ]
+  },
+  emptyWallet: {
+    receiveAddress: {
+      '#737358 receive address of a new wallet': {
+        publicAddress: 'a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75'
+      }
+    },
+    insufficientFunds: {
+      '#737352 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: 'a3riVFFPikGNt2jL8URcFTRJrLG6eMiA75',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }

@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const bitcoin: FixtureType = {
   pluginId: 'bitcoin',
@@ -56,6 +56,10 @@ export const bitcoin: FixtureType = {
           'bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3',
         metadata: {}
       }
+    ],
+    'receive address': [
+      '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
+      { publicAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F', metadata: {} }
     ],
     'uri address': [
       'bitcoin:1F1tAaz5x1HUXrCNLbtMDqcw6o5GNn4xqX',
@@ -319,5 +323,55 @@ export const bitcoin: FixtureType = {
       'wallet:ecashbitcoin',
       'wallet:ecashbitcoinbetanet'
     ]
+  },
+  explorers: {
+    '#781039 explorer links': {
+      address: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
+      addressLink: {
+        host: 'mempool.space',
+        path: '/address/1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F'
+      },
+      txid,
+      transactionLink: { host: 'mempool.space', path: `/tx/${txid}` }
+    }
+  },
+  rejectUris: {
+    '#737047 invalid addresses': [
+      // Valid addresses with the last character changed
+      ['1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9q', 'InvalidPublicAddressError'],
+      [
+        'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3tq',
+        'InvalidPublicAddressError'
+      ],
+      // Malformed strings
+      ['bc1qNOTAVALIDADDRESS123', 'InvalidPublicAddressError'],
+      ['notAnAddress', 'InvalidPublicAddressError']
+    ],
+    '#780186 Ethereum address': [
+      [
+        '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+        'InvalidPublicAddressError'
+      ],
+      ['ethereum:0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045', 'InvalidUriError']
+    ]
+  },
+  emptyWallet: {
+    format: 'bip44',
+    receiveAddress: {
+      '#737054 receive address of a new wallet': {
+        publicAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F'
+      }
+    },
+    insufficientFunds: {
+      '#737048 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }
