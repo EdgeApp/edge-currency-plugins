@@ -90,6 +90,9 @@ export const pivx: FixtureType = {
     }
   },
   rejectUris: {
+    // The case also expects a Dogecoin address to be rejected. PIVX and Dogecoin
+    // share the P2PKH version byte 0x1e, so a Dogecoin address is a valid PIVX
+    // address and cannot be rejected.
     '#737554 invalid addresses': [
       // A valid address with the last character changed
       ['DJUL5gWQG7Bho8W2vzCGj8S5LvQJ5Cwu7q', 'InvalidPublicAddressError'],
