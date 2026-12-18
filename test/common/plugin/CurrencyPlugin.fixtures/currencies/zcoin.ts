@@ -216,7 +216,7 @@ export const zcoin: FixtureType = {
   },
   rejectUris: {
     '#737351 invalid addresses': [
-      // Valid addresses with the last character changed
+      // A valid address with the last character changed
       ['a3riVFFPikGNt2jL8URcFTRJrLG6eMiA7q', 'InvalidPublicAddressError'],
       // Malformed strings
       ['aZZZnotarealfiroaddress999', 'InvalidPublicAddressError'],
