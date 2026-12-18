@@ -356,9 +356,10 @@ export const bitcoin: FixtureType = {
     ]
   },
   emptyWallet: {
-    format: 'bip44',
     receiveAddress: {
-      '#737054 receive address of a new wallet': {
+      '#737054 receive address of a new no-Segwit wallet': {
+        // A no-Segwit wallet is bip44, which has only a P2PKH address
+        format: 'bip44',
         publicAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F'
       }
     },

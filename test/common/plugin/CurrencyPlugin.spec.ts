@@ -304,23 +304,17 @@ describe('currencyPlugins.spec', () => {
 
       this.timeout(10000)
 
-      const {
-        format,
-        insufficientFunds = {},
-        receiveAddress = {}
-      } = emptyWallet
-      let engine: EdgeCurrencyEngine | undefined
+      const { insufficientFunds = {}, receiveAddress = {} } = emptyWallet
 
-      // The engine is never started, so it contacts no server
-      const getEngine = (): EdgeCurrencyEngine => {
-        if (engine == null) throw new Error('No engine')
-        return engine
-      }
+      // One engine per wallet format, keyed by the format a case asks for
+      const engines = new Map<string | undefined, EdgeCurrencyEngine>()
 
-      before('Engine', async function () {
-        if (tools == null) {
-          tools = await plugin.makeCurrencyTools()
-        }
+      const getEngine = async (
+        format?: string
+      ): Promise<EdgeCurrencyEngine> => {
+        const existing = engines.get(format)
+        if (existing != null) return existing
+
         const privateKeys = await tools.createPrivateKey(WALLET_TYPE, {
           format
         })
@@ -329,7 +323,9 @@ describe('currencyPlugins.spec', () => {
           keys: privateKeys,
           id: '!'
         })
-        engine = await plugin.makeCurrencyEngine(
+        // Never call startEngine here: an engine that is not started contacts
+        // no server
+        const engine = await plugin.makeCurrencyEngine(
           {
             type: WALLET_TYPE,
             keys: { ...privateKeys, ...publicKeys },
@@ -345,19 +341,28 @@ describe('currencyPlugins.spec', () => {
             userSettings: {}
           }
         )
+        engines.set(format, engine)
+        return engine
+      }
+
+      before('Plugin', async function () {
+        if (tools == null) {
+          tools = await plugin.makeCurrencyTools()
+        }
       })
 
-      after('Engine', async function () {
-        await engine?.killEngine()
+      after('Engines', async function () {
+        for (const engine of engines.values()) await engine.killEngine()
       })
 
       Object.entries(receiveAddress).forEach(([test, expected]) => {
         it(test, async function () {
+          const engine = await getEngine(expected.format)
           const {
             publicAddress,
             segwitAddress,
             legacyAddress
-          } = await getEngine().getFreshAddress({ tokenId: null })
+          } = await engine.getFreshAddress({ tokenId: null })
           assert.deepEqual(
             { publicAddress, segwitAddress, legacyAddress },
             {
@@ -371,12 +376,11 @@ describe('currencyPlugins.spec', () => {
 
       Object.entries(insufficientFunds).forEach(([test, spendInfo]) => {
         it(test, async function () {
-          const error: unknown = await getEngine()
-            .makeSpend(spendInfo)
-            .then(
-              () => undefined,
-              error => error
-            )
+          const engine = await getEngine()
+          const error: unknown = await engine.makeSpend(spendInfo).then(
+            () => undefined,
+            error => error
+          )
           assert.isDefined(error, 'makeSpend did not reject')
           const fundsError = asMaybeInsufficientFundsError(error)
           assert.isDefined(fundsError, String(error))

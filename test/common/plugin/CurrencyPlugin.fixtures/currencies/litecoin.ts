@@ -320,9 +320,10 @@ export const litecoin: FixtureType = {
     ]
   },
   emptyWallet: {
-    format: 'bip44',
     receiveAddress: {
-      '#737452 receive address of a new wallet': {
+      '#737452 receive address of a new no-Segwit wallet': {
+        // A no-Segwit wallet is bip44, which has only a P2PKH address
+        format: 'bip44',
         publicAddress: 'LR6gjk6rzxSPvFHRQHkrPcSKYjM3ekRG31'
       }
     },

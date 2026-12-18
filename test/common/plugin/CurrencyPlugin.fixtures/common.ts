@@ -60,9 +60,9 @@ export interface FixtureType {
     [testName: string]: Array<[string, string]>
   }
   emptyWallet?: {
-    format?: string // Defaults to the format a new wallet gets
     receiveAddress?: {
       [testName: string]: {
+        format?: string // Defaults to the format a new wallet gets
         publicAddress: string
         segwitAddress?: string
         legacyAddress?: string
