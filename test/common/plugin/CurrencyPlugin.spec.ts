@@ -1,4 +1,5 @@
-import { assert } from 'chai'
+import chai, { assert } from 'chai'
+import chaiAsPromised from 'chai-as-promised'
 import { makeMemoryDisklet } from 'disklet'
 import {
   asMaybeInsufficientFundsError,
@@ -17,6 +18,8 @@ import { noOp, testLog } from '../../util/testLog'
 import { makeFakeNativeIo } from '../../utils'
 import { ExplorerLink } from './CurrencyPlugin.fixtures/common'
 import { fixtures } from './CurrencyPlugin.fixtures/index'
+
+chai.use(chaiAsPromised)
 
 const callbacks: EdgeCurrencyEngineCallbacks = {
   onAddressChanged: noOp,
@@ -297,11 +300,14 @@ describe('currencyPlugins.spec', () => {
       Object.entries(rejectUris).forEach(([test, uris]) => {
         it(test, async function () {
           for (const [uri, message] of uris) {
-            const promise = tools.parseUri(uri)
-            await assert.isRejected(promise)
-            await promise.catch(error =>
-              assert.equal(error.message, message, uri)
+            const error: unknown = await tools.parseUri(uri).then(
+              () => undefined,
+              error => error
             )
+            if (!(error instanceof Error)) {
+              throw new Error(`parseUri accepted ${uri}`)
+            }
+            assert.equal(error.message, message, uri)
           }
         })
       })
