@@ -8,6 +8,8 @@ import {
   EncodeUriMetadata,
   ExtendedParseUri
 } from '../../../../src/common/plugin/types'
+import { UtxoData } from '../../../../src/common/utxobased/db/types'
+import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 
 export interface ExplorerLink {
   host: string
@@ -68,6 +70,9 @@ export interface FixtureType {
         legacyAddress?: string
       }
     }
+
+    // The engine holds no coins. A case about a wallet with a balance passes
+    // its coins in otherParams.txOptions.utxos.
     insufficientFunds?: { [testName: string]: EdgeSpendInfo }
   }
 }
@@ -112,5 +117,20 @@ export const key = [
 // Any transaction id will do: the explorer tests only place it in a link
 export const txid =
   'e72cf47a324b8ed0ae66697e4435124e659ece83901f379ed2158fa2440652a0'
+
+// A coin for a spend that fails on the amount. Only its value is real: the
+// spend is rejected before the script is read.
+export const makeFakeUtxo = (value: string): UtxoData => ({
+  id: `${txid}_0`,
+  txid,
+  vout: 0,
+  value,
+  scriptPubkey: '',
+  script: '',
+  scriptType: ScriptTypeEnum.p2pkh,
+  blockHeight: 1,
+  spent: false
+})
+
 export const mnemonics = [mnemonic]
 export const airbitzSeeds = ['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=']

@@ -1,4 +1,11 @@
-import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
+import {
+  airbitzSeeds,
+  FixtureType,
+  key,
+  makeFakeUtxo,
+  mnemonics,
+  txid
+} from '../common'
 
 export const bitcoin: FixtureType = {
   pluginId: 'bitcoin',
@@ -364,14 +371,15 @@ export const bitcoin: FixtureType = {
       }
     },
     insufficientFunds: {
-      '#737048 spend from an empty wallet': {
+      '#737048 spend above the balance': {
         tokenId: null,
         spendTargets: [
           {
             publicAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
-            nativeAmount: '100000'
+            nativeAmount: '100000000' // 1 BTC, from 0.00086322 BTC
           }
-        ]
+        ],
+        otherParams: { txOptions: { utxos: [makeFakeUtxo('86322')] } }
       }
     }
   }
