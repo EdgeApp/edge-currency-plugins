@@ -54,6 +54,9 @@ export interface WalletCaseFixture {
   historyCase: string
   resyncCase: string
 
+  // A spend of more than either confirmed coin holds
+  send?: SpendCase
+
   // What the engine makes of blockbook.incoming. The address is the one the
   // wallet shows before it arrives. A bip49 wallet shows a segwitAddress beside
   // it, the second one of its bip84 branch, because the history used the first.

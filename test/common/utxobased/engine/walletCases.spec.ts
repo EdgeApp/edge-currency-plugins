@@ -1,5 +1,5 @@
 import { Transaction } from 'altcoin-js'
-import { add, gt } from 'biggystring'
+import { add, gt, sub } from 'biggystring'
 import { assert } from 'chai'
 import { makeMemoryDisklet } from 'disklet'
 import {
@@ -475,7 +475,37 @@ describe('walletCases.spec', function () {
         for (const { isNew } of resyncEvents) assert.equal(isNew, false)
       })
 
-      const { receiveCase, unconfirmedBalanceCase, unconfirmedSpend } = fixture
+      const {
+        receiveCase,
+        send,
+        unconfirmedBalanceCase,
+        unconfirmedSpend
+      } = fixture
+
+      if (send != null) {
+        it(send.title, async function () {
+          const wallet = await startWallet(fixture, keys)
+          const { engine } = wallet
+          const { networkFee, txid } = send
+
+          const sent = await spendEverything(
+            wallet,
+            keys,
+            send,
+            fixture.balance
+          )
+          await engine.saveTx(sent)
+
+          const spent = add(send.nativeAmount, networkFee)
+          await waitForBalance(wallet, sub(fixture.balance, spent))
+          const [newest, ...older] = await getLongerHistory(engine, fixture)
+          assert.equal(newest.txid, txid)
+          assert.equal(newest.isSend, true)
+          assert.equal(newest.nativeAmount, `-${spent}`)
+          assert.equal(newest.networkFee, networkFee)
+          assert.deepEqual(older, fixture.history)
+        })
+      }
 
       if (receiveCase != null) {
         // #780231 is skipped because an eCash engine ignores the notice of a
