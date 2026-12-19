@@ -38,5 +38,11 @@ export const feathercoin: WalletCaseFixture = {
     }
   ],
   historyCase: '#780960 transaction history',
-  resyncCase: '#780904 resync'
+  resyncCase: '#780904 resync',
+  incoming: {
+    address: '3Bc2aYa1cjKyoxTSPGrKwNtSmGHBQB4iqs',
+    segwitAddress: 'fc1qpy78c3ye43z2fzjt2sy0upryatfhp0uueplz5d',
+    nativeAmount: '50000000000'
+  },
+  receiveCase: '#780959 receive'
 }

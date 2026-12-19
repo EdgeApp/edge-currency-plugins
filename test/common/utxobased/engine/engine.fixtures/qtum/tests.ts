@@ -38,5 +38,10 @@ export const qtum: WalletCaseFixture = {
     }
   ],
   historyCase: '#780968 transaction history',
-  resyncCase: '#779607 resync'
+  resyncCase: '#779607 resync',
+  incoming: {
+    address: 'QXbZL7Vf8JvNXsbyHvzG9zeBBEKhiFV91q',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780967 receive'
 }

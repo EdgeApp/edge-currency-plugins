@@ -1,3 +1,5 @@
+import { Transaction } from 'altcoin-js'
+import { add, gt } from 'biggystring'
 import { assert } from 'chai'
 import { makeMemoryDisklet } from 'disklet'
 import {
@@ -10,13 +12,18 @@ import {
   makeFakeIo
 } from 'edge-core-js'
 import { afterEach, before, beforeEach, describe, it } from 'mocha'
+import { base16 } from 'rfc4648'
 
 import edgeCorePlugins from '../../../../src/index'
 import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
 import { noOpCallbacks, testLog } from '../../../util/testLog'
 import { makeFakeNativeIo } from '../../../utils'
 import { key } from '../../plugin/CurrencyPlugin.fixtures/common'
-import { HistoryEntry, WalletCaseFixture } from './engine.fixtures/common'
+import {
+  HistoryEntry,
+  SpendCase,
+  WalletCaseFixture
+} from './engine.fixtures/common'
 import { fixtures } from './engine.fixtures/walletCases'
 
 const WALLET_ID = '!'
@@ -26,6 +33,12 @@ const POLL_MS = 10
 // so a test that waits in vain fails with the name of what it waited for.
 const WAIT_MS = 8000
 const SPARE_MS = 2000
+
+/** Pays the hash 11…11, which is the outside address on every chain */
+const OUTSIDE_SCRIPT = `76a914${'11'.repeat(20)}88ac`
+
+const toHex = (bytes: ArrayLike<number>): string =>
+  base16.stringify(bytes).toLowerCase()
 
 interface StartedWallet {
   engine: EdgeCurrencyEngine
@@ -194,6 +207,19 @@ const getHistory = async (
   return transactions.map(toHistoryEntry)
 }
 
+/**
+ * Gets the history of a wallet that has one transaction more than its fixture,
+ * with that one first.
+ */
+const getLongerHistory = async (
+  engine: EdgeCurrencyEngine,
+  fixture: WalletCaseFixture
+): Promise<HistoryEntry[]> => {
+  const history = await getHistory(engine)
+  assert.lengthOf(history, fixture.history.length + 1)
+  return history
+}
+
 const assertWallet = async (
   engine: EdgeCurrencyEngine,
   { balance, history }: WalletCaseFixture
@@ -201,6 +227,96 @@ const assertWallet = async (
   assert.equal(engine.getBalance({ tokenId: null }), balance)
   assert.equal(engine.getNumTransactions({ tokenId: null }), history.length)
   assert.deepEqual(await getHistory(engine), history)
+}
+
+/** Checks both addresses the app can show to receive the incoming payment */
+const assertFreshAddress = async (
+  engine: EdgeCurrencyEngine,
+  incoming: NonNullable<WalletCaseFixture['incoming']>
+): Promise<void> => {
+  const fresh = await engine.getFreshAddress({ tokenId: null })
+  assert.equal(fresh.publicAddress, incoming.address)
+  assert.equal(fresh.segwitAddress, incoming.segwitAddress)
+}
+
+/**
+ * Pushes the fixture's incoming payment, unconfirmed, to the address the wallet
+ * shows, and waits until the engine reports it and the balance that counts it.
+ * Returns that balance.
+ */
+const receiveIncoming = async (
+  fixture: WalletCaseFixture,
+  wallet: StartedWallet
+): Promise<string> => {
+  const { engine, events, server } = wallet
+  const payment = fixture.blockbook.incoming
+  const expected = fixture.incoming
+  if (payment == null || expected == null) {
+    throw new Error(`No incoming payment for fixture "${fixture.pluginId}"`)
+  }
+  const { txid } = payment
+  const { address, nativeAmount } = expected
+
+  await assertFreshAddress(engine, expected)
+
+  const balance = add(fixture.balance, nativeAmount)
+  const findEvent = (): EdgeTransactionEvent | undefined =>
+    events.find(({ transaction }) => transaction.txid === txid)
+  server.addTransaction(payment)
+  await waitFor(
+    'the incoming transaction',
+    () => findEvent()?.transaction.txid,
+    txid
+  )
+  await waitForBalance(wallet, balance)
+
+  const event = findEvent()
+  assert.equal(event?.isNew, true)
+  assert.equal(event?.transaction.blockHeight, 0)
+  assert.equal(event?.transaction.nativeAmount, nativeAmount)
+  assert.deepEqual(event?.transaction.ourReceiveAddresses, [address])
+  return balance
+}
+
+/**
+ * Builds, signs and broadcasts a spend that needs every coin in the wallet, and
+ * checks it against the fixture and against what the server got. The coins add
+ * up to the balance given, so the outputs and the fee must too.
+ */
+const spendEverything = async (
+  { engine, server }: StartedWallet,
+  keys: JsonObject,
+  expected: SpendCase,
+  balance: string
+): Promise<EdgeTransaction> => {
+  const { publicAddress, nativeAmount, networkFee, txid, inputs } = expected
+  const unsigned = await engine.makeSpend({
+    tokenId: null,
+    spendTargets: [{ publicAddress, nativeAmount }]
+  })
+  const signed = await engine.signTx(unsigned, keys)
+  const sent = await engine.broadcastTx(signed)
+  assert.deepEqual(server.sentTransactions, [signed.signedTx])
+  assert.equal(signed.signedTx, expected.signedTx)
+  assert.equal(sent.txid, txid)
+  assert.equal(sent.networkFee, networkFee)
+
+  const { ins, outs } = Transaction.fromHex(signed.signedTx)
+  assert.sameMembers(
+    ins.map(({ hash, index }) => `${toHex([...hash].reverse())}:${index}`),
+    inputs
+  )
+  const payments = outs.filter(({ script }) => toHex(script) === OUTSIDE_SCRIPT)
+  assert.deepEqual(
+    payments.map(({ value }) => String(value)),
+    [nativeAmount]
+  )
+  const total = outs.reduce(
+    (sum, { value }) => add(sum, String(value)),
+    networkFee
+  )
+  assert.equal(total, balance)
+  return sent
 }
 
 describe('walletCases.spec', function () {
@@ -338,6 +454,10 @@ describe('walletCases.spec', function () {
 
         await waitForSync(wallet, fixture)
         await assertWallet(engine, fixture)
+        if (fixture.incoming != null) {
+          // The sync marked the addresses before these as used
+          await assertFreshAddress(engine, fixture.incoming)
+        }
 
         const queries = server.requests
           .slice(requestCount)
@@ -354,6 +474,130 @@ describe('walletCases.spec', function () {
         }
         for (const { isNew } of resyncEvents) assert.equal(isNew, false)
       })
+
+      const { receiveCase, unconfirmedBalanceCase, unconfirmedSpend } = fixture
+
+      if (receiveCase != null) {
+        // #780231 is skipped because an eCash engine ignores the notice of a
+        // new transaction until it restarts: asBlockbookAddress in
+        // info/ecash.ts strips the "ecash:" prefix from the notice's address,
+        // and the engine's own addresses keep it.
+        // https://github.com/EdgeApp/edge-currency-plugins/issues/473
+        const receiveIt = fixture.pluginId === 'ecash' ? it.skip : it
+
+        receiveIt(receiveCase, async function () {
+          const wallet = await startWallet(fixture, keys)
+          const { engine, events, reported, server } = wallet
+          const balance = await receiveIncoming(fixture, wallet)
+
+          const height = fixture.blockbook.blockHeight + 1
+          const [{ txid }] = await getLongerHistory(engine, fixture)
+          assert.equal(txid, fixture.blockbook.incoming?.txid)
+          server.mine(txid, height)
+          await waitFor(
+            'the confirmation',
+            () => findLastEvent(events, txid)?.transaction.blockHeight,
+            height
+          )
+          // The app counts confirmations from the block height it was told
+          await waitFor(
+            'the new block height',
+            () => reported.blockHeight,
+            height
+          )
+          const confirmed = findLastEvent(events, txid)
+          if (confirmed == null) throw new Error(`No event for ${txid}`)
+          const [newest] = await getLongerHistory(engine, fixture)
+          assert.deepEqual(toHistoryEntry(confirmed.transaction), newest)
+          await waitForBalance(wallet, balance)
+
+          // The payment is announced once, not again when it confirms
+          const announced = events.filter(({ isNew }) => isNew)
+          assert.deepEqual(
+            announced.map(({ transaction }) => transaction.txid),
+            [txid]
+          )
+        })
+      }
+
+      if (unconfirmedBalanceCase != null) {
+        it(unconfirmedBalanceCase, async function () {
+          const wallet = await startWallet(fixture, keys)
+          const { engine, events, reported, server } = wallet
+          await receiveIncoming(fixture, wallet)
+
+          const [newest, ...older] = await getLongerHistory(engine, fixture)
+          assert.equal(newest.txid, fixture.blockbook.incoming?.txid)
+          assert.equal(newest.blockHeight, 0)
+          assert.deepEqual(older, fixture.history)
+
+          // After a restart, the engine asks for the payment again while it is
+          // still unconfirmed, and does not announce it a second time
+          await engine.killEngine()
+          const eventCount = events.length
+          const requestCount = server.requests.length
+          reported.progress = 0
+          await openForTest(
+            async () => await engine.startEngine(),
+            async () => await engine.killEngine()
+          )
+          await waitFor('the sync after a restart', () => reported.progress, 1)
+          const queried = server.requests
+            .slice(requestCount)
+            .filter(({ method }) => method === 'getAccountInfo')
+            .map(({ params }) => params.descriptor)
+          assert.include(queried, fixture.incoming?.address)
+          // It may report the payment again, but not as a new one
+          const repeated = events
+            .slice(eventCount)
+            .filter(({ transaction }) => transaction.txid === newest.txid)
+          for (const { isNew } of repeated) assert.equal(isNew, false)
+        })
+      }
+
+      if (unconfirmedSpend != null) {
+        it(unconfirmedSpend.title, async function () {
+          const wallet = await startWallet(fixture, keys)
+          const balance = await receiveIncoming(fixture, wallet)
+          assert.isTrue(gt(unconfirmedSpend.nativeAmount, fixture.balance))
+
+          await spendEverything(wallet, keys, unconfirmedSpend, balance)
+        })
+      }
     })
   }
+
+  describe('Address rotation', function () {
+    it('#780140 fresh address after use', async function () {
+      const rotating = fixtures.filter(({ nextAddress }) => nextAddress != null)
+      assert.isNotEmpty(rotating)
+
+      // This test syncs one wallet after another
+      const waitMs = rotating.length * WAIT_MS
+      this.timeout(waitMs + SPARE_MS)
+      testRun.deadline = Date.now() + waitMs
+
+      for (const fixture of rotating) {
+        const wallet = await startWallet(fixture, await makeKeys(fixture))
+        const { engine } = wallet
+        const { publicAddress: usedAddress } = await engine.getFreshAddress({
+          tokenId: null
+        })
+        assert.isFalse(await engine.isAddressUsed(usedAddress))
+        await receiveIncoming(fixture, wallet)
+
+        await waitFor(
+          `a fresh ${fixture.pluginId} address`,
+          async () => {
+            const { publicAddress } = await engine.getFreshAddress({
+              tokenId: null
+            })
+            return publicAddress
+          },
+          fixture.nextAddress
+        )
+        assert.isTrue(await engine.isAddressUsed(usedAddress))
+      }
+    })
+  })
 })

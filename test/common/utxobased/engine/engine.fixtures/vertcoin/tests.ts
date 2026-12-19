@@ -38,5 +38,11 @@ export const vertcoin: WalletCaseFixture = {
     }
   ],
   historyCase: '#780979 transaction history',
-  resyncCase: '#780910 resync'
+  resyncCase: '#780910 resync',
+  incoming: {
+    address: '3NZAg2muAYn3tfEzD2VDzsvWYvUUw4cXqZ',
+    segwitAddress: 'vtc1q59kp0uv7y4shceyly6wjf7esj8uzsshxx6hr76',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780978 receive'
 }

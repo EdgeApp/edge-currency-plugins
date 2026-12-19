@@ -38,5 +38,10 @@ export const ecash: WalletCaseFixture = {
     }
   ],
   historyCase: '#780126 transaction history',
-  resyncCase: '#780903 resync'
+  resyncCase: '#780903 resync',
+  incoming: {
+    address: 'ecash:qq32l7ncyy6nktmxdjucjupq75nekzar9yyerrzfwm',
+    nativeAmount: '50000000000'
+  },
+  receiveCase: '#780231 receive'
 }

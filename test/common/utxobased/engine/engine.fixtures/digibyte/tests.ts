@@ -38,5 +38,11 @@ export const digibyte: WalletCaseFixture = {
     }
   ],
   historyCase: '#780952 transaction history',
-  resyncCase: '#780901 resync'
+  resyncCase: '#780901 resync',
+  incoming: {
+    address: 'SV46XcqAPbapXgfKAu4bx713vC6LTvMHma',
+    segwitAddress: 'dgb1qxgjg8hc83ytfrrdj6jdf2uejf428yhqe53j054',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780951 receive'
 }

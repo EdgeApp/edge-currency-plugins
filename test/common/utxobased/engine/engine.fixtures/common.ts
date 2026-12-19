@@ -35,10 +35,15 @@ export interface WalletCaseFixture {
   // What the server knows. Each hex must hash to its txid, because the engine
   // signs a legacy input with the whole transaction it spends. The server reads
   // only the JSON fields, never the hex, so keep the two the same. The wallet's
-  // scripts derive from the key in CurrencyPlugin.fixtures/common.ts.
+  // scripts derive from the key in CurrencyPlugin.fixtures/common.ts, and
+  // incoming pays its first unused receive address.
   blockbook: {
     blockHeight: number
     transactions: FakeTransaction[]
+
+    // A payment to the wallet that it does not know yet, and no block holds.
+    // Blockbook reports the height of such a transaction as -1.
+    incoming?: FakeTransaction
   }
 
   // What the engine makes of either one, newest transaction first
@@ -48,4 +53,43 @@ export interface WalletCaseFixture {
   // Test names, which start with the TestRail case id they prove
   historyCase: string
   resyncCase: string
+
+  // What the engine makes of blockbook.incoming. The address is the one the
+  // wallet shows before it arrives. A bip49 wallet shows a segwitAddress beside
+  // it, the second one of its bip84 branch, because the history used the first.
+  // Derive that one with code that uses neither altcoin-js nor src/, as was done
+  // for the values here. The four fields below, from receiveCase to nextAddress,
+  // each need both this and blockbook.incoming.
+  incoming?: { address: string; segwitAddress?: string; nativeAmount: string }
+
+  receiveCase?: string
+  unconfirmedBalanceCase?: string
+
+  // A spend of more than the confirmed balance
+  unconfirmedSpend?: SpendCase
+
+  // The address the wallet shows once incoming has used the one before.
+  // #780140 covers every fixture that has one.
+  nextAddress?: string
+}
+
+/** A spend that needs every coin in the wallet, and what comes of it */
+export interface SpendCase {
+  title: string
+  publicAddress: string
+  nativeAmount: string
+  networkFee: string
+  txid: string
+
+  // The signed bytes, in hex. A segwit signature is not part of the txid, so
+  // only these show a wrong one. Before changing this value, verify the ECDSA
+  // signature of each input with code that uses neither altcoin-js nor src/, as
+  // was done for the value here. Check it against the input's public key, which
+  // must hash to the coin's script, and the chain's sighash: BIP143 for a segwit
+  // input, BIP143 with the fork id for any bitcoincash or ecash input, else the
+  // legacy one. The hash is double SHA-256, but single on groestlcoin.
+  signedTx: string
+
+  // Each coin it spends, as txid:vout
+  inputs: string[]
 }

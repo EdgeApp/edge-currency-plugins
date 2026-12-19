@@ -38,5 +38,11 @@ export const litecoin: WalletCaseFixture = {
     }
   ],
   historyCase: '#781072 transaction history',
-  resyncCase: '#780906 resync'
+  resyncCase: '#780906 resync',
+  incoming: {
+    address: 'MKFp4wCag4PcFsrVy29ffqmU1hSqyvZ8ZQ',
+    segwitAddress: 'ltc1q4cyxgd9mygtlmuce4v488zmxwnemz2azsqa70d',
+    nativeAmount: '500000000'
+  },
+  nextAddress: 'MQKc8w36HqJwYrA82tkDn3AGnnFVxNAzDF'
 }

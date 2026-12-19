@@ -38,5 +38,11 @@ export const groestlcoin: WalletCaseFixture = {
     }
   ],
   historyCase: '#780964 transaction history',
-  resyncCase: '#780905 resync'
+  resyncCase: '#780905 resync',
+  incoming: {
+    address: '39AS3YJxavuGaSZYLUrGoRH8RMiML75PvG',
+    segwitAddress: 'grs1qvkwlkvz7u2rcr5gpyujt4svu9ws3972v6gep7c',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780963 receive'
 }

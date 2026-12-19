@@ -38,5 +38,10 @@ export const ravencoin: WalletCaseFixture = {
     }
   ],
   historyCase: '#780971 transaction history',
-  resyncCase: '#780908 resync'
+  resyncCase: '#780908 resync',
+  incoming: {
+    address: 'RWeoVaWxUWx8dPic8gJPgehNVzw4jbbGeB',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780970 receive'
 }

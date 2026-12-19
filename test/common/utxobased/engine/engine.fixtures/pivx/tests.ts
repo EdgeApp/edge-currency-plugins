@@ -38,5 +38,10 @@ export const pivx: WalletCaseFixture = {
     }
   ],
   historyCase: '#780127 transaction history',
-  resyncCase: '#780907 resync'
+  resyncCase: '#780907 resync',
+  incoming: {
+    address: 'DKtucjdbp68BPXY61crFoqeA76oZnpA8qv',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780232 receive'
 }

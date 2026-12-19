@@ -38,5 +38,11 @@ export const ufo: WalletCaseFixture = {
     }
   ],
   historyCase: '#780975 transaction history',
-  resyncCase: '#780909 resync'
+  resyncCase: '#780909 resync',
+  incoming: {
+    address: 'UTQkTDDGhZbPYhcW9gNcLmhTai35RhP5uv',
+    segwitAddress: 'uf1qydmzra4lrgyr2m06akpvqfacx6g88zd3yzfuqx',
+    nativeAmount: '5000000000000000'
+  },
+  receiveCase: '#780974 receive'
 }

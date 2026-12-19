@@ -38,5 +38,11 @@ export const bitcoincash: WalletCaseFixture = {
     }
   ],
   historyCase: '#780897 transaction history',
-  resyncCase: '#780899 resync'
+  resyncCase: '#780899 resync',
+  incoming: {
+    address: 'qz6px0msm9twhrw2j43azdzm2ns20phc3s387vq78f',
+    nativeAmount: '500000000'
+  },
+  receiveCase: '#780896 receive',
+  nextAddress: 'qp7wcfddzyx3wctpwe5mke9jvc4qqz6dcurwsz3y8c'
 }
