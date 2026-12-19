@@ -1,4 +1,4 @@
-import { airbitzSeeds, FixtureType, key, mnemonics } from '../common'
+import { airbitzSeeds, FixtureType, key, mnemonics, txid } from '../common'
 
 export const bitcoincash: FixtureType = {
   pluginId: 'bitcoincash',
@@ -42,6 +42,16 @@ export const bitcoincash: FixtureType = {
       'bitcoincash:qr95sy3j9xwd2ap32xkykttr4cvcu7as4y0qverfuy',
       {
         publicAddress: 'qr95sy3j9xwd2ap32xkykttr4cvcu7as4y0qverfuy',
+        metadata: {}
+      }
+    ],
+    // The app warns about a legacy address when legacyAddress is set. The
+    // warning itself is edge-react-gui's.
+    '#780188 Bitcoin legacy address': [
+      '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
+      {
+        publicAddress: 'qzav64n9pkpxwqn4yyjhrn6za0l4rsf7aqdk0xnlyy',
+        legacyAddress: '1J2ifnANinv4q1PFFKbHv7NhVi1Qiaey9F',
         metadata: {}
       }
     ],
@@ -362,5 +372,38 @@ export const bitcoincash: FixtureType = {
         }
       }
     ]
+  },
+  explorers: {
+    '#780898 explorer links': {
+      address: 'qzg4jlrxnlka4ne9qn6n7nt0dc32fwww0y49f3u4gf',
+      addressLink: {
+        host: 'blockchair.com',
+        path: '/bitcoin-cash/address/qzg4jlrxnlka4ne9qn6n7nt0dc32fwww0y49f3u4gf'
+      },
+      txid,
+      transactionLink: {
+        host: 'blockchair.com',
+        path: `/bitcoin-cash/transaction/${txid}`
+      }
+    }
+  },
+  emptyWallet: {
+    receiveAddress: {
+      '#737077 receive address of a new wallet': {
+        publicAddress: 'qzg4jlrxnlka4ne9qn6n7nt0dc32fwww0y49f3u4gf',
+        legacyAddress: '1EFYBQe8NT1LRFMQFwH4FKZSaax6eh42jH'
+      }
+    },
+    insufficientFunds: {
+      '#737071 spend from an empty wallet': {
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: 'qzg4jlrxnlka4ne9qn6n7nt0dc32fwww0y49f3u4gf',
+            nativeAmount: '100000'
+          }
+        ]
+      }
+    }
   }
 }
