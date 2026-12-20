@@ -28,14 +28,14 @@
     "fix": "eslint . --fix",
     "lib": "sucrase -q -t typescript,imports -d ./lib ./src",
     "lint": "eslint .",
-    "precommit": "lint-staged && npm-run-all types test",
+    "precommit": "lint-staged && npm-run-all types types.masonfile test",
     "prepare": "husky install && patch-package && npm-run-all clean lib types webpack",
     "start": "webpack serve",
     "test": "node -r sucrase/register --test Masonfile.test.ts && mocha",
     "types.masonfile": "node node_modules/typescript-masonfile/bin/tsc -p tsconfig.masonfile.json",
     "types": "tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-plugins dist",
-    "verify": "npm-run-all prepare lint types test"
+    "verify": "npm-run-all prepare lint types types.masonfile test"
   },
   "lint-staged": {
     "*.{js,ts,json}": "eslint"
