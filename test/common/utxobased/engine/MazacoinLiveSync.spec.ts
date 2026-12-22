@@ -1,4 +1,5 @@
 import { assert } from 'chai'
+import { asBoolean, asNumber, asObject, asString } from 'cleaners'
 import { randomBytes } from 'crypto'
 import { makeMemoryDisklet } from 'disklet'
 import {
@@ -28,6 +29,28 @@ liveDescribe('MAZA read-only live fresh wallet sync', function () {
     }
     const endpoint = info.engineInfo.serverConfigs?.[0].uris[0]
     if (endpoint == null) throw new Error('MAZA Blockbook endpoint missing')
+    const asStatus = asObject({
+      blockbook: asObject({
+        coin: asString,
+        bestHeight: asNumber,
+        inSync: asBoolean
+      }),
+      backend: asObject({ chain: asString, blocks: asNumber })
+    })
+    const fetchTip = async (): Promise<number> => {
+      const response = await fetch(`${endpoint}/api/v2`, { timeout: 15000 })
+      assert.isTrue(response.ok, 'Blockbook status unavailable')
+      const { blockbook, backend } = asStatus(await response.json())
+      assert.include(
+        ['maza', 'mazacoin'],
+        blockbook.coin.toLowerCase().replace(/ /g, '')
+      )
+      assert.equal(backend.chain, 'main')
+      assert.isTrue(blockbook.inSync)
+      assert.isAtMost(Math.abs(blockbook.bestHeight - backend.blocks), 2)
+      return blockbook.bestHeight
+    }
+    const initialTip = await fetchTip()
     const fakeIo = makeFakeIo()
     const liveFetch = (fetch as unknown) as EdgeFetchFunction
     const log = makeFakeLog()
@@ -92,11 +115,16 @@ liveDescribe('MAZA read-only live fresh wallet sync', function () {
       await engine.startEngine()
       const deadline = Date.now() + 120000
       while (Date.now() < deadline) {
-        if (progress === 1 && engine.getBlockHeight() >= 4000000) break
+        if (progress === 1 && engine.getBlockHeight() >= initialTip - 2) break
         await new Promise(resolve => setTimeout(resolve, 500))
       }
       assert.equal(progress, 1, 'address synchronization incomplete')
-      assert.isAtLeast(engine.getBlockHeight(), 4000000)
+      const currentTip = await fetchTip()
+      assert.isAtMost(
+        Math.abs(engine.getBlockHeight() - currentTip),
+        2,
+        'wallet height differs from the current Blockbook tip'
+      )
       assert.equal(engine.getBalance({ tokenId: null }), '0')
       assert.equal(engine.getNumTransactions({ tokenId: null }), 0)
       assert.deepEqual(await engine.getTransactions({ tokenId: null }), [])
