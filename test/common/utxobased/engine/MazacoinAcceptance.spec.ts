@@ -54,7 +54,7 @@ const callbacks: EdgeCurrencyEngineCallbacks = {
   onWcNewContractCall: noOp
 }
 
-// Disklet cache flushes asynchronously. No networking, signing, or broadcasting.
+// Disklet cache flushes asynchronously. No networking or broadcasting.
 const flush = async (): Promise<void> =>
   await new Promise(resolve => setTimeout(resolve, 500))
 
@@ -140,7 +140,7 @@ describe('MAZA offline wallet acceptance', function () {
     await assertInsufficient(engine, '1')
   })
 
-  it('imports a synthetic history page and constructs unsigned spends', async () => {
+  it('imports history, constructs and saves a synthetic offline spend', async () => {
     const disklet = makeMemoryDisklet()
     await initialize(disklet)
     const dataLayer = await makeDataLayer({ disklet })
@@ -281,5 +281,35 @@ describe('MAZA offline wallet acceptance', function () {
       assert.equal(tx.nativeAmount, String(-sendValue - Number(tx.networkFee)))
     }
     await assertInsufficient(engine, String(value + 1))
+
+    // Fake IO uses deterministic fixture entropy. The previous transaction
+    // spends a fabricated outpoint, so this signed spend is not broadcastable.
+    // Never call broadcastTx or expose keys or signatures in logs.
+    await engine.signTx(low, {}).then(
+      () => assert.fail('A read-only wallet must not sign'),
+      error => assert.include(String(error), 'read-only wallet')
+    )
+    const signed = await engine.signTx(low, keys)
+    const rawSigned = Transaction.fromHex(signed.signedTx)
+    assert.equal(signed.txid, rawSigned.getId())
+    assert.equal(rawSigned.ins[0].witness.length, 2)
+    assert.equal(rawSigned.outs.length, 2)
+    assert.equal(
+      rawSigned.outs.reduce((sum, out) => sum + out.value, 0),
+      value - Number(signed.networkFee)
+    )
+
+    // Save locally and reopen the wallet from the same memory disklet. This
+    // exercises pending outgoing history but simulates no network acceptance.
+    await engine.saveTx(signed)
+    await flush()
+    const reopened = await makeEngine(disklet)
+    const savedHistory = await reopened.getTransactions({ tokenId: null })
+    assert.lengthOf(savedHistory, 2)
+    const savedSend = savedHistory.find(tx => tx.txid === signed.txid)
+    assert.isDefined(savedSend)
+    assert.isTrue(savedSend?.isSend)
+    assert.equal(savedSend?.nativeAmount, signed.nativeAmount)
+    assert.equal(savedSend?.blockHeight, 0)
   })
 })
