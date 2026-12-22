@@ -67,6 +67,8 @@ describe('MAZA package-entry and address interoperability', function () {
     await assert.isRejected(
       tools.parseUri('bitcoin:1BoatSLRHtKNngkdXEeobR76b53LETtpyT')
     )
-    await assert.isRejected(tools.parseUri('1BoatSLRHtKNngkdXEeobR76b53LETtpyT'))
+    await assert.isRejected(
+      tools.parseUri('1BoatSLRHtKNngkdXEeobR76b53LETtpyT')
+    )
   })
 })
