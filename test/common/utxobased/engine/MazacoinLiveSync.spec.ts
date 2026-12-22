@@ -91,10 +91,8 @@ liveDescribe('MAZA read-only live fresh wallet sync', function () {
       await engine.addGapLimitAddresses([])
       await engine.startEngine()
       const deadline = Date.now() + 120000
-      while (
-        (progress !== 1 || engine.getBlockHeight() < 4000000) &&
-        Date.now() < deadline
-      ) {
+      while (Date.now() < deadline) {
+        if (progress === 1 && engine.getBlockHeight() >= 4000000) break
         await new Promise(resolve => setTimeout(resolve, 500))
       }
       assert.equal(progress, 1, 'address synchronization incomplete')
