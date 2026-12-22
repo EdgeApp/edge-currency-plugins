@@ -26,7 +26,9 @@ describe('MAZA package-entry and address interoperability', function () {
   it('loads registered currency tools and derives all native receive formats', async () => {
     const io = makeFakeIo()
     const factory = edgeCorePlugins.mazacoin
-    assert.isFunction(factory)
+    if (typeof factory !== 'function') {
+      throw new TypeError('MAZA plugin factory is missing')
+    }
     const plugin = factory({
       initOptions: {},
       infoPayload: {},
