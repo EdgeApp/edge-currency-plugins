@@ -132,7 +132,7 @@ describe('MAZA offline wallet acceptance', function () {
 
   it('has empty history and balance before any network sync', async () => {
     const engine = await initialize(makeMemoryDisklet())
-    const fresh = await engine.getFreshAddress({})
+    const fresh = await engine.getFreshAddress({ tokenId: null })
     assert.equal(fresh.segwitAddress, wallet.getAddress(receivePath).address)
     assert.equal(engine.getBalance({ tokenId: null }), '0')
     assert.equal(engine.getNumTransactions({ tokenId: null }), 0)
