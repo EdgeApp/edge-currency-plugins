@@ -76,6 +76,8 @@ export interface ServerStates {
   stop: () => void
   serverCanGetTx: (uri: string, txid: string) => boolean
   serverCanGetAddress: (uri: string, address: string) => boolean
+  /** Whether a connected server that is not in the list can get the address */
+  canAskOtherServer: (address: string, excludedUris: string[]) => boolean
   serverCanGetAddressHistory: (uri: string, address: string) => boolean
   serverIsAwareOfAddress: (uri: string, address: string) => boolean
   getServerState: (uri: string) => ServerState | undefined
@@ -864,6 +866,15 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
         if (state.addresses.has(address)) return false
       }
       return true
+    },
+
+    canAskOtherServer(address: string, excludedUris: string[]): boolean {
+      return Object.entries(serverStatesCache).some(
+        ([uri, state]) =>
+          !excludedUris.includes(uri) &&
+          state.blockbook.isConnected &&
+          instance.serverCanGetAddress(uri, address)
+      )
     },
 
     serverCanGetAddressHistory(uri: string, address: string): boolean {

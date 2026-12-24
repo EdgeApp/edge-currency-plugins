@@ -33,6 +33,7 @@ interface FetchTransactionArgs {
   blockHeight?: number
   blockHeightMax?: number
   txId?: string
+  txIds?: string[]
   options?: EdgeGetTransactionsOptions & {
     endDate?: Date
     startDate?: Date
@@ -351,7 +352,7 @@ export async function makeDataLayer(
     async fetchTransactions(
       args: FetchTransactionArgs
     ): Promise<Array<TransactionData | undefined>> {
-      const { blockHeightMax, txId, options } = args
+      const { blockHeightMax, txId, txIds, options } = args
       let { blockHeight } = args
       const txs: Array<TransactionData | undefined> = []
       await baselets.tx(async tables => {
@@ -359,6 +360,9 @@ export async function makeDataLayer(
         if (txId != null) {
           const txById = await tables.txById.query('', [txId])
           txs.push(...txById)
+        }
+        if (txIds != null) {
+          txs.push(...(await tables.txById.query('', txIds)))
         }
         // Fetch transactions by min block height
         if (blockHeightMax != null && blockHeight == null) blockHeight = 0

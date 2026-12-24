@@ -61,6 +61,13 @@ export const makeMetadata = async (
     ) => {
       await lock.acquireAsync()
       try {
+        // A refresh reports every address, also when no balance changed:
+        const isChanged = addressBalanceChanges.some(
+          ({ scriptPubkey, balance }) =>
+            balance !== (cache.addressBalances[scriptPubkey] ?? '0')
+        )
+        if (!isChanged) return
+
         addressBalanceChanges.forEach(({ scriptPubkey, balance }) => {
           if (balance === '0') {
             removeItem(cache.addressBalances, scriptPubkey)
