@@ -32,6 +32,8 @@ const callbacks: EdgeCurrencyEngineCallbacks = {
   onNewTokens: noOp,
   onSeenTxCheckpoint: noOp,
   onStakingStatusChanged: noOp,
+  onSubscribeAddresses: noOp,
+  onSyncStatusChanged: noOp,
   onTokenBalanceChanged: noOp,
   onTransactions: noOp,
   onTransactionsChanged: noOp,
@@ -83,7 +85,8 @@ describe('UtxoEngineProcessor address repair', function () {
         walletLocalEncryptedDisklet: walletLocalDisklet,
         customTokens: {},
         enabledTokenIds: [],
-        userSettings: {}
+        userSettings: {},
+        walletSettings: {}
       }
     )
 

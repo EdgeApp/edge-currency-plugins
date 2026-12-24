@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: `getDisplayPrivateKeyParts` currency tools method, with one named part per private key value.
+- added: `getDisplayPublicKeyParts` currency tools method, with one named part per xpub.
+- changed: Show a wallet's private and public keys without waiting for its engine to load.
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.

@@ -86,6 +86,8 @@ const callbacks: EdgeCurrencyEngineCallbacks = {
   onNewTokens: noOp,
   onSeenTxCheckpoint: noOp,
   onStakingStatusChanged: noOp,
+  onSubscribeAddresses: noOp,
+  onSyncStatusChanged: noOp,
   onTokenBalanceChanged: noOp,
   onTransactions: noOp,
   onTransactionsChanged: noOp,
@@ -224,7 +226,8 @@ describe('own-spend guards in the engine', function () {
         walletLocalEncryptedDisklet: walletLocalDisklet,
         customTokens: {},
         enabledTokenIds: [],
-        userSettings: {}
+        userSettings: {},
+        walletSettings: {}
       }
     )
 
