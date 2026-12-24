@@ -91,6 +91,8 @@ describe('engine.spec', function () {
       onNewTokens() {},
       onSeenTxCheckpoint() {},
       onStakingStatusChanged() {},
+      onSubscribeAddresses() {},
+      onSyncStatusChanged() {},
       onTokenBalanceChanged() {},
       onTransactions(transactionEvents) {
         fakeLogger.info('onTransactions:', transactionEvents)
@@ -113,7 +115,8 @@ describe('engine.spec', function () {
       walletLocalEncryptedDisklet: walletLocalDisklet,
       customTokens: {},
       enabledTokenIds: [],
-      userSettings: tests.ChangeSettings
+      userSettings: tests.ChangeSettings,
+      walletSettings: {}
     }
 
     describe(`Engine Creation Errors for Wallet type ${WALLET_TYPE}`, function () {
