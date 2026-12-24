@@ -106,6 +106,24 @@ export function makeCurrencyTools(
       return safeWalletInfo.keys.publicKey
     },
 
+    async getDisplayPrivateKey(
+      privateWalletInfo: EdgeWalletInfo
+    ): Promise<string> {
+      const { format, seed } = asCurrencyPrivateKey(privateWalletInfo.keys)
+      return format === 'bip32'
+        ? Buffer.from(seed, 'base64').toString('hex')
+        : seed
+    },
+
+    async getDisplayPublicKey(
+      publicWalletInfo: EdgeWalletInfo
+    ): Promise<string> {
+      const { publicKeys } = asPublicKey(publicWalletInfo.keys)
+      return Object.values(publicKeys)
+        .filter(xpub => xpub != null)
+        .join('\n')
+    },
+
     async parseUri(uri: string): Promise<ExtendedParseUri> {
       // CashStamps and similar paper-wallet tools prefix a WIF private key with
       // a "<code>-wif:" protohandler (e.g. "bch-wif:<WIF>"). Strip it so the

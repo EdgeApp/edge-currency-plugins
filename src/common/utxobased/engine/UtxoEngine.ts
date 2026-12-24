@@ -532,21 +532,6 @@ export async function makeUtxoEngine(
       return await Promise.resolve(undefined)
     },
 
-    getDisplayPrivateSeed(privateKeys: JsonObject): string | null {
-      const privateKey = asMaybeCurrencyPrivateKey(privateKeys)
-      if (privateKey == null) return null
-      return privateKey.format === 'bip32'
-        ? Buffer.from(privateKey.seed, 'base64').toString('hex')
-        : privateKey.seed
-    },
-
-    getDisplayPublicSeed(): string | null {
-      const xpubs = publicKey.publicKeys
-      return Object.values(xpubs)
-        .filter(xpub => xpub != null)
-        .join('\n')
-    },
-
     async getFreshAddress(
       opts: EdgeGetReceiveAddressOptions
     ): Promise<EdgeFreshAddress> {
