@@ -25,6 +25,9 @@ import {
 import { EncodeUriMetadata, ExtendedParseUri, PluginInfo } from './types'
 import { getFormatsForNetwork } from './utils'
 
+// The order for showing a wallet's xpubs:
+const newestFormats = ['bip84', 'bip49', 'bip44', 'bip32'] as const
+
 /**
  * The core currency plugin.
  * Provides information about the currency,
@@ -145,6 +148,20 @@ export function makeCurrencyTools(
       return Object.values(publicKeys)
         .filter(xpub => xpub != null)
         .join('\n')
+    },
+
+    async getDisplayPublicKeyParts(
+      publicWalletInfo: EdgeWalletInfo
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { publicKeys } = asPublicKey(publicWalletInfo.keys)
+      const parts: EdgeDisplayKeyPart[] = []
+      for (const format of newestFormats) {
+        const xpub = publicKeys[format]
+        if (xpub == null) continue
+        // An xpub reveals the wallet's whole history:
+        parts.push({ name: `${format}Xpub`, value: xpub, secret: true })
+      }
+      return parts
     },
 
     async parseUri(uri: string): Promise<ExtendedParseUri> {

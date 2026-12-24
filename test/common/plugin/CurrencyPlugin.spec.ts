@@ -253,6 +253,7 @@ const displayCases: Array<{
   privateText: string
   publicText: string
   privateParts: EdgeDisplayKeyPart[]
+  publicParts: EdgeDisplayKeyPart[]
 }> = [
   {
     name: 'a legacy base64 seed',
@@ -274,6 +275,14 @@ const displayCases: Array<{
       },
       { name: 'format', value: 'bip32', secret: false },
       { name: 'coinType', value: '0', secret: false }
+    ],
+    publicParts: [
+      {
+        name: 'bip32Xpub',
+        value:
+          'xpub68nL1srfAa6BYkvCMtRyPKmLE5MFocKpvYoYKQ7k8RrdZ9auNnaxA2kH9NxKaodVxpWxo53STyP232j7RbQSVPP2ww9UtyS6ePjL6grkG4w',
+        secret: true
+      }
     ]
   },
   {
@@ -287,6 +296,14 @@ const displayCases: Array<{
       { name: 'mnemonic', value: mnemonic, secret: true },
       { name: 'format', value: 'bip32', secret: false },
       { name: 'coinType', value: '0', secret: false }
+    ],
+    publicParts: [
+      {
+        name: 'bip32Xpub',
+        value:
+          'xpub68jrRzQfUmwSaf5Y37Yd5uwfnMRxiR14M3HBonDr91GB7GKEh7R9Mvu2UeCtbASfXZ9FdNo9FwFx6a37HNXUDiXVQFXuadXmevRBa3y7rL8',
+        secret: true
+      }
     ]
   },
   {
@@ -299,6 +316,14 @@ const displayCases: Array<{
       { name: 'mnemonic', value: mnemonic, secret: true },
       { name: 'format', value: 'bip44', secret: false },
       { name: 'coinType', value: '0', secret: false }
+    ],
+    publicParts: [
+      {
+        name: 'bip44Xpub',
+        value:
+          'xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj',
+        secret: true
+      }
     ]
   },
   {
@@ -311,6 +336,20 @@ const displayCases: Array<{
       { name: 'mnemonic', value: mnemonic, secret: true },
       { name: 'format', value: 'bip49', secret: false },
       { name: 'coinType', value: '0', secret: false }
+    ],
+    publicParts: [
+      {
+        name: 'bip84Xpub',
+        value:
+          'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs',
+        secret: true
+      },
+      {
+        name: 'bip49Xpub',
+        value:
+          'ypub6Ww3ibxVfGzLrAH1PNcjyAWenMTbbAosGNB6VvmSEgytSER9azLDWCxoJwW7Ke7icmizBMXrzBx9979FfaHxHcrArf3zbeJJJUZPf663zsP',
+        secret: true
+      }
     ]
   }
 ]
@@ -360,7 +399,8 @@ describe('display keys', function () {
     privateKeys,
     privateText,
     publicText,
-    privateParts
+    privateParts,
+    publicParts
   } of displayCases) {
     it(`shows the private key of ${name}`, async function () {
       const text = await tools.getDisplayPrivateKey?.(
@@ -384,6 +424,16 @@ describe('display keys', function () {
         makeBitcoinInfo(privateKeys)
       )
       assert.deepEqual(parts, privateParts)
+    })
+
+    it(`splits the public key of ${name} into parts`, async function () {
+      const publicKeys = await tools.derivePublicKey(
+        makeBitcoinInfo(privateKeys)
+      )
+      const parts = await tools.getDisplayPublicKeyParts?.(
+        makeBitcoinInfo(publicKeys)
+      )
+      assert.deepEqual(parts, publicParts)
     })
 
     // Import refuses legacy seeds:
@@ -422,5 +472,19 @@ describe('display keys', function () {
       makeBitcoinInfo({ publicKeys: { bip84: 'zpub', bip49: 'ypub' } })
     )
     assert.equal(text, 'ypub\nzpub')
+  })
+
+  it('lists every xpub part newest format first', async function () {
+    const parts = await tools.getDisplayPublicKeyParts?.(
+      makeBitcoinInfo({
+        publicKeys: { bip32: 'a', bip44: 'b', bip49: 'c', bip84: 'd' }
+      })
+    )
+    assert.deepEqual(parts, [
+      { name: 'bip84Xpub', value: 'd', secret: true },
+      { name: 'bip49Xpub', value: 'c', secret: true },
+      { name: 'bip44Xpub', value: 'b', secret: true },
+      { name: 'bip32Xpub', value: 'a', secret: true }
+    ])
   })
 })
