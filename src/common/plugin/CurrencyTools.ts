@@ -3,6 +3,7 @@ import * as bip39 from 'bip39'
 import { asMaybe, uncleaner } from 'cleaners'
 import {
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -113,6 +114,28 @@ export function makeCurrencyTools(
       return format === 'bip32'
         ? Buffer.from(seed, 'base64').toString('hex')
         : seed
+    },
+
+    async getDisplayPrivateKeyParts(
+      privateWalletInfo: EdgeWalletInfo
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { coinType, format, seed } = asCurrencyPrivateKey(
+        privateWalletInfo.keys
+      )
+      // A phrase can be stored as bip32, so the format does not tell the two
+      // apart. This is the same test `seedOrMnemonicToXPriv` derives with:
+      const seedPart: EdgeDisplayKeyPart = seed.includes(' ')
+        ? { name: 'mnemonic', value: seed, secret: true }
+        : {
+            name: 'legacySeed',
+            value: Buffer.from(seed, 'base64').toString('hex'),
+            secret: true
+          }
+      return [
+        seedPart,
+        { name: 'format', value: format, secret: false },
+        { name: 'coinType', value: String(coinType), secret: false }
+      ]
     },
 
     async getDisplayPublicKey(
