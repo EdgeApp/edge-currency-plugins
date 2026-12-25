@@ -1,6 +1,13 @@
 import { expect } from 'chai'
 
+import { EngineEvent } from '../../../../src/common/plugin/EngineEmitter'
+import {
+  AddressData,
+  UtxoData
+} from '../../../../src/common/utxobased/db/types'
 import { pickNextTask } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
+import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
+import { testLog } from '../../../util/testLog'
 
 type CommonParams = Parameters<typeof pickNextTask>[0]
 
@@ -111,6 +118,110 @@ describe('pickNextTask while the engine loads its addresses', function () {
       'watch blocks',
       'query address-1',
       'watch address-2'
+    ])
+  })
+})
+
+describe('pickNextTask with a new balance for an address', function () {
+  const scriptPubkey = '0014' + '11'.repeat(20)
+  const utxo: UtxoData = {
+    id: 'aa_0',
+    txid: 'aa',
+    vout: 0,
+    value: '100000',
+    scriptPubkey,
+    script: scriptPubkey,
+    scriptType: ScriptTypeEnum.p2wpkh,
+    blockHeight: 1,
+    spent: false
+  }
+
+  // Processes the UTXO, and returns what that changed, in order:
+  const processUtxo = async (dataLayer: {
+    fetchAddress: () => Promise<Partial<AddressData> | undefined>
+    saveAddress: () => Promise<void>
+  }): Promise<{ changes: unknown[]; error: unknown }> => {
+    const changes: unknown[] = []
+    const fakeCommon = {
+      addressesLoaded: true,
+      dataLayer: {
+        fetchAddress: dataLayer.fetchAddress,
+        fetchUtxos: async () => [],
+        removeUtxos: async () => {
+          changes.push('removeUtxos')
+        },
+        saveAddress: async () => {
+          changes.push('saveAddress')
+          await dataLayer.saveAddress()
+        },
+        saveUtxo: async () => {
+          changes.push('saveUtxo')
+        }
+      },
+      electrumHistoryAddresses: new Set(),
+      emitter: {
+        emit: (event: EngineEvent, _currencyCode: string, value: unknown) => {
+          changes.push({ event, value })
+        }
+      },
+      log: testLog,
+      pluginInfo: { currencyInfo: { currencyCode: 'BTC' } },
+      serverStates: {
+        getServerState: () => ({ blockSubscriptionStatus: 'subscribed' })
+      },
+      taskCache: {
+        ...makeTaskCache(),
+        dataLayerUtxoCache: {
+          [scriptPubkey]: {
+            processing: false,
+            full: true,
+            utxos: [utxo],
+            path: { format: 'bip84', changeIndex: 0 }
+          }
+        }
+      }
+    }
+    // Only the parts pickNextTask reads to save the UTXOs of an address:
+    const common = (fakeCommon as unknown) as CommonParams
+    const error = await pickNextTask(
+      common,
+      'wss://blockbook.example.com/websocket'
+    )
+      .next()
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      )
+    return { changes, error }
+  }
+
+  it('changes nothing when the address is missing', async function () {
+    const { changes, error } = await processUtxo({
+      fetchAddress: async () => undefined,
+      saveAddress: async () => undefined
+    })
+
+    expect(String(error)).to.include('address not found')
+    expect(changes).to.deep.equal([])
+  })
+
+  it('reports the balance even if the address fails to save', async function () {
+    const { changes, error } = await processUtxo({
+      fetchAddress: async () => ({ scriptPubkey }),
+      saveAddress: async () => {
+        throw new Error('disk full')
+      }
+    })
+
+    expect(String(error)).to.include('disk full')
+    expect(changes).to.deep.equal([
+      'removeUtxos',
+      'saveUtxo',
+      'saveAddress',
+      {
+        event: EngineEvent.ADDRESS_BALANCE_CHANGED,
+        value: [{ scriptPubkey, balance: '100000' }]
+      }
     ])
   })
 })

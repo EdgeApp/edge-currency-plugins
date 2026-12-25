@@ -298,7 +298,7 @@ export function makeUtxoEngineProcessor(
 
   // The address load that is under way or done, if any. A load that stop()
   // ended is no longer this one, and must not change the engine:
-  let currentLoad: symbol | undefined
+  let currentLoad: AddressLoad | undefined
 
   /**
    * Loads the addresses for start() or addGapLimitAddresses(), whichever comes
@@ -307,9 +307,9 @@ export function makeUtxoEngineProcessor(
    * cache holds every address. The load it returns is no longer the current one
    * if stop() ran in the meantime.
    */
-  const run = async (): Promise<symbol> => {
+  const run = async (): Promise<AddressLoad> => {
     if (currentLoad != null) return currentLoad
-    const load = Symbol('address load')
+    const load: AddressLoad = { changedBalances: new Set() }
     currentLoad = load
 
     try {
@@ -404,12 +404,21 @@ export function makeUtxoEngineProcessor(
     return addressData
   }
 
+  emitter.on(
+    EngineEvent.ADDRESS_BALANCE_CHANGED,
+    (_currencyCode, addressBalanceChanges): void => {
+      for (const { scriptPubkey } of addressBalanceChanges) {
+        currentLoad?.changedBalances.add(scriptPubkey)
+      }
+    }
+  )
+
   // Initialize the addressSubscribeCache with the existing addresses already
   // processed by the DataLayer. This happens once per load, before `run`
   // extends the lookahead. Saving a transaction can call setLookAhead before or
   // during it. A load that stop() ended returns early.
   const initializeAddressSubscriptions = async (
-    load: symbol
+    load: AddressLoad
   ): Promise<void> => {
     const addressBalanceChanges: Array<{
       scriptPubkey: string
@@ -466,11 +475,15 @@ export function makeUtxoEngineProcessor(
 
     // Only emit address balance events after processing all initial addresses
     // because we want to only propagate the wallet balance change event after
-    // initialization is complete.
+    // initialization is complete. Leave out any balance that a saved
+    // transaction changed in the meantime, because the loop may have read the
+    // old one.
     emitter.emit(
       EngineEvent.ADDRESS_BALANCE_CHANGED,
       pluginInfo.currencyInfo.currencyCode,
-      addressBalanceChanges
+      addressBalanceChanges.filter(
+        ({ scriptPubkey }) => !load.changedBalances.has(scriptPubkey)
+      )
     )
   }
 
@@ -752,6 +765,12 @@ const internalGetFreshAddress = async (
     nativeBalance
   }
 }
+
+interface AddressLoad {
+  /** The scriptPubkeys whose balance has changed since the load began. */
+  readonly changedBalances: Set<string>
+}
+
 interface CommonParams {
   pluginInfo: PluginInfo
   walletInfo: SafeWalletInfo
@@ -1720,6 +1739,22 @@ const processDataLayerUtxos = async (
     }
   }
 
+  let newBalance = '0'
+  for (const utxo of Object.values(updatedUtxos)) {
+    // Accumulate over the new address balance
+    if (!utxo.spent) newBalance = add(utxo.value, newBalance)
+  }
+
+  // Find the address before changing any UTXO. Otherwise a missing address
+  // would leave the UTXOs saved without their balance change:
+  let address: AddressData | undefined
+  if (newBalance !== oldBalance) {
+    address = await common.dataLayer.fetchAddress(scriptPubkey)
+    if (address == null) {
+      throw new Error('address not found when processing UTXO transactions')
+    }
+  }
+
   // Remove any spent UTXOs that have confirmations
   await common.dataLayer.removeUtxos(utxoIdsToRemove)
 
@@ -1727,13 +1762,7 @@ const processDataLayerUtxos = async (
   // Save updated UTXO set
   //
 
-  let newBalance = '0'
   for (const utxo of Object.values(updatedUtxos)) {
-    if (!utxo.spent) {
-      // Accumulate over the new address balance
-      newBalance = add(utxo.value, newBalance)
-    }
-    // Save new UTXOs
     await common.dataLayer.saveUtxo(utxo)
   }
 
@@ -1742,35 +1771,35 @@ const processDataLayerUtxos = async (
   //
 
   // Address balance and emit address balance change event
-  if (newBalance !== oldBalance) {
+  if (address != null) {
     common.log('address balance changed:', {
       scriptPubkey,
       oldBalance,
       newBalance
     })
-    common.emitter.emit(
-      EngineEvent.ADDRESS_BALANCE_CHANGED,
-      common.pluginInfo.currencyInfo.currencyCode,
-      [
-        {
-          scriptPubkey,
-          balance: newBalance
-        }
-      ]
-    )
 
     // Update balances for address that have this scriptPubkey
-    const address = await common.dataLayer.fetchAddress(scriptPubkey)
-
-    if (address == null) {
-      throw new Error('address not found when processing UTXO transactions')
+    try {
+      await common.dataLayer.saveAddress({
+        ...address,
+        balance: newBalance,
+        used: true
+      })
+    } finally {
+      // Emit after the save, so an address load that begins after this event
+      // reads the new balance. Emit even if the save fails, because the UTXOs
+      // are saved and no later update would report this change:
+      common.emitter.emit(
+        EngineEvent.ADDRESS_BALANCE_CHANGED,
+        common.pluginInfo.currencyInfo.currencyCode,
+        [
+          {
+            scriptPubkey,
+            balance: newBalance
+          }
+        ]
+      )
     }
-
-    await common.dataLayer.saveAddress({
-      ...address,
-      balance: newBalance,
-      used: true
-    })
   }
 
   // Extend the lookahead for any address these UTXOs mark used:

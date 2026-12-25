@@ -636,6 +636,66 @@ describe('saveTx in each engine state', function () {
     }
   })
 
+  it('keeps the balance of a save during the address load', async function () {
+    const { disklet, isHeld, read } = holdReads(
+      await makeFundedDisklet(),
+      ADDRESS_BUCKET
+    )
+    const engine = await makeEngine(disklet)
+    const started = engine.startEngine()
+    await waitFor(isHeld)
+
+    // The load reads the old input balances before the save changes them:
+    const saved = engine.saveTx(makeSentTx())
+    read.resolve()
+    await Promise.all([started, saved])
+    await expectSaved(disklet)
+    expect(engine.getBalance({ tokenId: null })).equals('109700')
+  })
+
+  it('keeps the balance of a save when a stop ends the load', async function () {
+    const { disklet, isHeld, read } = holdReads(
+      await makeFundedDisklet(),
+      ADDRESS_BUCKET
+    )
+    const engine = await makeEngine(disklet)
+    const started = engine.startEngine()
+    await waitFor(isHeld)
+    await engine.killEngine()
+
+    const saved = engine.saveTx(makeSentTx())
+    read.resolve()
+    await Promise.all([started, saved])
+    await expectSaved(disklet)
+    expect(engine.getBalance({ tokenId: null })).equals('109700')
+  })
+
+  it('keeps the balance of a save when a restart replaces the load', async function () {
+    const addresses = holdReads(
+      await makeFundedDisklet(LATE_USED_INDEXES),
+      ADDRESS_BUCKET
+    )
+    const latePaths = holdReads(addresses.disklet, LATE_PATH_BUCKET)
+    const engine = await makeEngine(latePaths.disklet)
+    const started = engine.startEngine()
+    await waitFor(addresses.isHeld)
+
+    // The first load reads the old input balances, and the save changes them
+    // before that load ends:
+    const saved = engine.saveTx(makeSentTx())
+    addresses.read.resolve()
+    await saved
+    await waitFor(latePaths.isHeld)
+    await engine.killEngine()
+    const restarted = engine.startEngine()
+    await delay(SETTLE_MS)
+
+    latePaths.read.resolve()
+    await Promise.all([started, restarted])
+    await expectSaved(latePaths.disklet)
+    expect(engine.getBalance({ tokenId: null })).equals('109700')
+  })
+
   it('saves on an engine stopped before it synced, then syncs', async function () {
     const disklet = await makeFundedDisklet()
     const engine = await makeEngine(disklet)
