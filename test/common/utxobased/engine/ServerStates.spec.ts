@@ -636,6 +636,19 @@ describe('ServerStates.serverCanGetAddressHistory', function () {
     )
   })
 
+  it('asks another server only once that one is connected', async () => {
+    await connect(WS_URI)
+    const connected = connect(ELECTRUM_URI)
+    expect(serverStates.getServerState(ELECTRUM_URI)).to.not.equal(undefined)
+    expect(serverStates.canAskOtherServer(ADDRESS, [WS_URI])).to.equal(false)
+
+    await connected
+    expect(serverStates.canAskOtherServer(ADDRESS, [WS_URI])).to.equal(true)
+    expect(
+      serverStates.canAskOtherServer(ADDRESS, [WS_URI, ELECTRUM_URI])
+    ).to.equal(false)
+  })
+
   it('hands address histories back to Electrum once Blockbook disconnects', async () => {
     await connect(ELECTRUM_URI)
     await connect(WS_URI)

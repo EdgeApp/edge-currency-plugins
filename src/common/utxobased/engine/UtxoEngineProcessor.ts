@@ -43,6 +43,7 @@ import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
 import AwaitLock from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
+import { contradictsRecentSends } from './util/recentSends'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
   getFormatSupportedBranches,
@@ -50,6 +51,7 @@ import {
   pathToPurposeType,
   validScriptPubkeyFromAddress
 } from './utils'
+import { makeUtxoRefresher, UtxoRefresher } from './UtxoRefresher'
 import { UtxoWalletTools } from './UtxoWalletTools'
 
 export interface UtxoEngineProcessor {
@@ -79,6 +81,17 @@ export interface UtxoEngineProcessor {
   loadWifs: (wifs: string[]) => Promise<void>
 
   processUtxos: (utxos: UtxoData[]) => Promise<void>
+
+  /**
+   * Asks the servers for every address's UTXOs again and reports the balances,
+   * without touching the sync status. Does nothing before the initial sync
+   * completes.
+   *
+   * Also asks for the history of each address with a coin whose transaction is
+   * not stored. This resolves without waiting for that, so such a coin may not
+   * be spendable yet.
+   */
+  refresh: () => Promise<void>
 }
 
 export interface UtxoEngineProcessorConfig extends EngineConfig {
@@ -86,6 +99,13 @@ export interface UtxoEngineProcessorConfig extends EngineConfig {
   seenTxCheckpoint: (value?: string) => string | undefined
   walletTools: UtxoWalletTools
   walletInfo: SafeWalletInfo
+  /**
+   * Timing overrides so tests can run refreshes in milliseconds. Production
+   * uses the defaults.
+   */
+  refreshCooldownMs?: number
+  refreshDeadlineMs?: number
+  wakeUpMs?: number
 }
 
 export function makeUtxoEngineProcessor(
@@ -99,7 +119,10 @@ export function makeUtxoEngineProcessor(
     engineOptions,
     pluginState,
     pluginInfo,
+    refreshCooldownMs,
+    refreshDeadlineMs,
     seenTxCheckpoint,
+    wakeUpMs,
     walletInfo,
     walletTools
   } = config
@@ -263,7 +286,19 @@ export function makeUtxoEngineProcessor(
     log,
     pluginInfo,
     pluginState,
-    walletInfo
+    walletInfo,
+    wakeUpMs
+  })
+  const refresher = makeUtxoRefresher({
+    addressForUtxosCache: taskCache.addressForUtxosCache,
+    addressSubscribeCache: taskCache.addressSubscribeCache,
+    addressToScriptPubkey: walletTools.addressToScriptPubkey,
+    currencyCode: pluginInfo.currencyInfo.currencyCode,
+    dataLayer,
+    emitter,
+    log,
+    cooldownMs: refreshCooldownMs,
+    deadlineMs: refreshDeadlineMs
   })
   const common: CommonParams = {
     pluginInfo,
@@ -283,7 +318,9 @@ export function makeUtxoEngineProcessor(
     seenTxCheckpoint,
     serverStates,
     walletFormats,
-    lock
+    lock,
+    utxoLock: new AwaitLock(),
+    refresher
   }
 
   serverStates.setPickNextTaskCB(serverUri => {
@@ -459,6 +496,7 @@ export function makeUtxoEngineProcessor(
 
     async stop(): Promise<void> {
       serverStates.stop()
+      refresher.stop()
       clearTaskCache()
       clearPendingTimeouts()
       running = false
@@ -599,37 +637,29 @@ export function makeUtxoEngineProcessor(
       }
     },
     async processUtxos(utxos: UtxoData[]) {
-      const utxoMap: Map<string, UtxoData[]> = new Map()
-      const utxoIds: Set<string> = new Set()
+      // The caller has just saved a transaction:
+      refresher.forgetRecentSends()
 
-      // Map updated utxos
+      const utxoMap: Map<string, UtxoData[]> = new Map()
       for (const utxo of utxos) {
         const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
-        if (!utxoMap.has(utxo.scriptPubkey))
-          utxoMap.set(utxo.scriptPubkey, utxoSet)
-        // Add utxo to set for scriptPubkey
+        utxoMap.set(utxo.scriptPubkey, utxoSet)
         utxoSet.push(utxo)
-        // Add UTXO ID set
-        utxoIds.add(utxo.id)
       }
 
       // Process UTXO sets for each scriptPubkey in map
       for (const [scriptPubkey, utxos] of utxoMap.entries()) {
-        // Get saved utxo set
-        const savedUtxos = await dataLayer.fetchUtxos({ scriptPubkey })
-        // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
-        const filteredUtxos = savedUtxos.filter(
-          utxo => utxo != null && !utxoIds.has(utxo?.id)
-        ) as UtxoData[]
-
-        // Add updated utxos to utxo set
-        const combinedUtxos = [...filteredUtxos, ...utxos]
-
         await processDataLayerUtxos(common, {
           scriptPubkey,
-          utxos: combinedUtxos
+          utxos,
+          source: 'wallet'
         })
       }
+    },
+
+    async refresh() {
+      if (!running || processedPercent < 1) return
+      await refresher.refresh()
     }
   }
 }
@@ -746,6 +776,9 @@ interface CommonParams {
   serverStates: ServerStates
   walletFormats: CurrencyFormat[]
   lock: AwaitLock
+  /** Held while an address's stored UTXOs are read and replaced */
+  utxoLock: AwaitLock
+  refresher: UtxoRefresher
 }
 
 interface TaskCache {
@@ -766,22 +799,33 @@ interface AddressForTransactionsCache {
     blockHeight: number
   }
 }
-interface AddressForUtxosCache {
-  [key: string]: { processing: boolean; path: ChangePath }
+export interface AddressForUtxosCache {
+  [key: string]: {
+    processing: boolean
+    path: ChangePath
+    /** Set if only a refresh wants this query */
+    refreshId?: number
+    /** The servers that failed a refresh's query. Others go first. */
+    failedServers?: string[]
+  }
 }
 /** The two per-address jobs that make up the sync progress ratio. */
 type AddressProcess = 'txs' | 'utxos'
 
-interface AddressSubscribeCache {
+export interface AddressSubscribeCache {
   [key: string]: { processing: boolean; path: ChangePath }
 }
+/** The UTXOs of one reply about one address, gathered until all are parsed. */
+interface AddressUtxoSet {
+  full: boolean
+  requiredCount: number
+  utxos: UtxoData[]
+  /** The address, if a refresh asked for this reply */
+  refreshedAddress?: string
+}
 interface DataLayerUtxoCache {
-  [key: string]: {
-    processing: boolean
-    full: boolean
-    utxos: UtxoData[]
-    path: ChangePath
-  }
+  /** By scriptPubkey. A newer reply replaces the set of an older one. */
+  [key: string]: AddressUtxoSet
 }
 interface BlockbookUtxoCache {
   [key: string]: {
@@ -789,7 +833,8 @@ interface BlockbookUtxoCache {
     processing: boolean
     path: ChangePath
     address: AddressData
-    requiredCount: number
+    /** The set of the reply that listed this UTXO */
+    utxoSet: AddressUtxoSet
   }
 }
 interface TransactionSpecificUpdateCache {
@@ -969,13 +1014,15 @@ export async function* pickNextTask(
       dataLayerUtxoCache
     )) {
       // Only process when all utxos for a specific address have been gathered
-      if (!cacheItem.processing && cacheItem.full) {
-        cacheItem.processing = true
+      if (cacheItem.full) {
+        // Remove it first, so a reply that arrives meanwhile starts a new one:
+        removeItem(dataLayerUtxoCache, scriptPubkey)
         await processDataLayerUtxos(common, {
           scriptPubkey,
-          utxos: cacheItem.utxos
+          utxos: cacheItem.utxos,
+          source: 'server',
+          refreshedAddress: cacheItem.refreshedAddress
         })
-        removeItem(dataLayerUtxoCache, scriptPubkey)
         return true
       }
     }
@@ -984,7 +1031,8 @@ export async function* pickNextTask(
   // Loop unparsed utxos, some require a network call to get the full tx data
   for (const [utxoId, cacheItem] of Object.entries(blockbookUtxoCache)) {
     const utxo = cacheItem.blockbookUtxo
-    if (!cacheItem.processing) {
+    // This loop pauses for replies, so the entry may be replaced by then:
+    if (!cacheItem.processing && blockbookUtxoCache[utxoId] === cacheItem) {
       // check if we need to fetch additional network content for legacy purpose type
       const purposeType = pathToPurposeType(
         cacheItem.path,
@@ -997,7 +1045,7 @@ export async function* pickNextTask(
       ) {
         // if we do need to make a network call, check with the serverState
         if (!common.serverStates.serverCanGetTx(serverUri, utxo.txid))
-          return false
+          return hasFullUtxoSet(dataLayerUtxoCache)
       }
       cacheItem.processing = true
       removeItem(blockbookUtxoCache, utxoId)
@@ -1008,13 +1056,29 @@ export async function* pickNextTask(
     }
   }
 
+  // Stop here if that completed an address, so the socket picks again and
+  // processes it. Otherwise it could wait for the socket's timer:
+  if (hasFullUtxoSet(dataLayerUtxoCache)) return true
+
   // Loop to process addresses to utxos
   for (const [address, cacheItem] of Object.entries(addressForUtxosCache)) {
-    // Check if we need to fetch address UTXOs
+    // Check if we need to fetch address UTXOs. This loop pauses for each
+    // reply, and the entry may be gone from the queue by then:
     if (
       !cacheItem.processing &&
+      addressForUtxosCache[address] === cacheItem &&
       common.serverStates.serverCanGetAddress(serverUri, address)
     ) {
+      // A server that fails quickly would otherwise use up all the attempts
+      // while another one could still answer:
+      const { failedServers } = cacheItem
+      if (
+        failedServers?.includes(serverUri) === true &&
+        common.serverStates.canAskOtherServer(address, failedServers)
+      ) {
+        continue
+      }
+
       cacheItem.processing = true
 
       removeItem(addressForUtxosCache, address)
@@ -1026,6 +1090,11 @@ export async function* pickNextTask(
         serverState,
         serverUri
       })
+
+      // Stop here, so the socket picks again and processes this reply before
+      // it asks about the next address. Otherwise the replies wait for the last
+      // query, and a refresh could reach its deadline with nothing to report:
+      if (cacheItem.refreshId != null) return true
     }
   }
 
@@ -1231,20 +1300,7 @@ async function* processCheckTransactionConfirmation(
     if (txResponse.blockHeight < 1) return false
     // Create new tx from raw tx
     const tx = processTransactionResponse(common, { txResponse })
-    // Remove any existing input utxos from the dataLayer
-    for (const input of tx.inputs) {
-      await common.dataLayer.removeUtxos([`${input.txId}_${input.outputIndex}`])
-    }
-    // Update output utxos's blockHeight any existing input utxos from the dataLayer
-    const utxoIds = tx.outputs.map(output => `${tx.txid}_${output.n}`)
-    const utxos = await common.dataLayer.fetchUtxos({
-      utxoIds
-    })
-    for (const utxo of utxos) {
-      if (utxo == null) continue
-      utxo.blockHeight = tx.blockHeight
-      await common.dataLayer.saveUtxo(utxo)
-    }
+    await updateConfirmedUtxos(common, tx)
     // Process and save new tx
     const processedTx = await common.dataLayer.saveTransaction({
       tx
@@ -1288,6 +1344,33 @@ async function* processCheckTransactionConfirmation(
       10000
     )
     return false
+  }
+}
+
+/**
+ * Removes the UTXOs a confirmed transaction spent, and sets the height of the
+ * ones it created.
+ */
+const updateConfirmedUtxos = async (
+  common: CommonParams,
+  tx: TransactionData
+): Promise<void> => {
+  // A send being saved can mark one of these UTXOs spent meanwhile:
+  await common.utxoLock.acquireAsync()
+  try {
+    for (const input of tx.inputs) {
+      await common.dataLayer.removeUtxos([`${input.txId}_${input.outputIndex}`])
+    }
+    const utxos = await common.dataLayer.fetchUtxos({
+      utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
+    })
+    for (const utxo of utxos) {
+      if (utxo == null) continue
+      utxo.blockHeight = tx.blockHeight
+      await common.dataLayer.saveUtxo(utxo)
+    }
+  } finally {
+    common.utxoLock.release()
   }
 }
 
@@ -1601,25 +1684,26 @@ async function* processAddressForUtxos(
       return true
     }
 
-    if (utxos.length === 0) {
-      addToDataLayerUtxoCache(
-        dataLayerUtxoCache,
-        cacheItem.path,
-        scriptPubkey,
-        0
-      )
-      return true
+    // Replaces the set of an older reply that is still being gathered. That
+    // one's UTXOs must not count towards this one, or outlive it:
+    const utxoSet: AddressUtxoSet = {
+      full: utxos.length === 0,
+      requiredCount: utxos.length,
+      utxos: [],
+      refreshedAddress: cacheItem.refreshId == null ? undefined : address
     }
+    dataLayerUtxoCache[scriptPubkey] = utxoSet
+    if (utxos.length === 0) return true
 
     for (const utxo of utxos) {
       const utxoId = `${utxo.txid}_${utxo.vout}`
       blockbookUtxoCache[utxoId] = {
         blockbookUtxo: utxo,
         processing: false,
-        requiredCount: utxos.length,
         path: cacheItem.path,
         // TypeScript yells otherwise
-        address: { ...addressData, path: addressData.path }
+        address: { ...addressData, path: addressData.path },
+        utxoSet
       }
     }
 
@@ -1629,9 +1713,52 @@ async function* processAddressForUtxos(
   } catch (err: unknown) {
     console.error(err)
     common.log('error while processing address for UTXOs:', err)
-    addressForUtxosCache[address] = { ...cacheItem, processing: false }
+    // A refresh asks again a few times until it is over, and leaves an entry
+    // alone that something else has queued meanwhile:
+    const isRetryWanted = common.refresher.recordFailure(
+      common.walletTools.addressToScriptPubkey(address),
+      cacheItem.refreshId
+    )
+    if (cacheItem.refreshId == null) {
+      addressForUtxosCache[address] = { ...cacheItem, processing: false }
+    } else if (isRetryWanted && addressForUtxosCache[address] == null) {
+      const { failedServers = [] } = cacheItem
+      addressForUtxosCache[address] = {
+        ...cacheItem,
+        processing: false,
+        failedServers: [...failedServers, serverUri]
+      }
+    }
     return false
   }
+}
+
+/**
+ * Must compare every field of UtxoData, because a UTXO that is the same as its
+ * stored row is not saved.
+ */
+const isSameUtxo = (a: UtxoData, b: UtxoData): boolean =>
+  a.id === b.id &&
+  a.txid === b.txid &&
+  a.vout === b.vout &&
+  a.value === b.value &&
+  a.scriptPubkey === b.scriptPubkey &&
+  a.script === b.script &&
+  a.redeemScript === b.redeemScript &&
+  a.scriptType === b.scriptType &&
+  a.blockHeight === b.blockHeight &&
+  a.spent === b.spent
+
+interface ProcessUtxosArgs {
+  scriptPubkey: string
+  utxos: UtxoData[]
+  /**
+   * A `server` reports the address's whole UTXO set. The `wallet` reports only
+   * the UTXOs that a transaction it saved has changed.
+   */
+  source: 'server' | 'wallet'
+  /** The address, if a refresh asked for this reply */
+  refreshedAddress?: string
 }
 
 /**
@@ -1640,29 +1767,95 @@ async function* processAddressForUtxos(
  */
 const processDataLayerUtxos = async (
   common: CommonParams,
-  args: {
-    scriptPubkey: string
-    utxos: UtxoData[]
-  }
+  args: ProcessUtxosArgs
 ): Promise<void> => {
-  const { utxos, scriptPubkey } = args
+  // A server's reply and a transaction being saved can touch the same address,
+  // and neither may work from rows the other is replacing:
+  await common.utxoLock.acquireAsync()
+  try {
+    await updateStoredUtxos(common, args)
+  } finally {
+    common.utxoLock.release()
+  }
 
-  const updatedUtxos: { [utxoId: string]: UtxoData } = Object.fromEntries(
-    [...utxos].map(utxo => [utxo.id, utxo])
-  )
-  const utxoIdsToRemove: string[] = []
-  const currentUtxos = await common.dataLayer.fetchUtxos({ scriptPubkey })
+  // Extend the lookahead first, as in processAddressForTransactions:
+  await setLookAhead(common).catch(err => {
+    common.log.error(err)
+    throw err
+  })
+
+  // Update the progress now that the UTXOs for an address have been processed
+  await common.updateProgressRatio(args.scriptPubkey, 'utxos')
+}
+
+/** Whether the transaction that created an unspent UTXO is not stored. */
+const hasMissingTx = async (
+  common: CommonParams,
+  utxos: UtxoData[]
+): Promise<boolean> => {
+  const txids = new Set<string>()
+  for (const utxo of utxos) {
+    if (!utxo.spent) txids.add(utxo.txid)
+  }
+  const txs = await common.dataLayer.fetchTransactions({ txIds: [...txids] })
+  return txs.includes(undefined)
+}
+
+const updateStoredUtxos = async (
+  common: CommonParams,
+  args: ProcessUtxosArgs
+): Promise<void> => {
+  const { utxos, scriptPubkey, source, refreshedAddress } = args
+
+  const currentUtxos: UtxoData[] = []
+  for (const utxo of await common.dataLayer.fetchUtxos({ scriptPubkey })) {
+    if (utxo == null)
+      throw new Error(
+        'Unexpected undefined utxo when processing unspent transactions'
+      )
+    currentUtxos.push(utxo)
+  }
+
+  const updatedUtxos = new Map<string, UtxoData>()
+  if (source === 'wallet') {
+    for (const utxo of currentUtxos) updatedUtxos.set(utxo.id, utxo)
+  }
+  // A pull must not undo the wallet's recent sends because it reached a server
+  // that has not seen them. A list that cannot be right beside them counts as
+  // the address's reply, and everything stored stays. A list that no refresh
+  // asked for is applied as it is, like without a pull:
+  if (refreshedAddress != null) {
+    const isContradiction = await contradictsRecentSends(
+      common.dataLayer,
+      await common.refresher.getRecentSends(),
+      utxos,
+      currentUtxos
+    )
+    if (isContradiction) {
+      common.log('address list not applied, it contradicts recent sends:', {
+        scriptPubkey
+      })
+      const address = await common.dataLayer.fetchAddress(scriptPubkey)
+      common.refresher.recordBalance(
+        scriptPubkey,
+        address?.balance ?? '0',
+        true,
+        true
+      )
+      return
+    }
+  }
+  for (const utxo of utxos) updatedUtxos.set(utxo.id, utxo)
 
   //
   // Modify existing UTXO set
   //
 
+  const currentUtxosById = new Map<string, UtxoData>()
+  const utxoIdsToRemove: string[] = []
   let oldBalance = '0'
   for (const utxo of currentUtxos) {
-    if (utxo == null)
-      throw new Error(
-        'Unexpected undefined utxo when processing unspent transactions'
-      )
+    currentUtxosById.set(utxo.id, utxo)
     if (!utxo.spent) {
       // Accumulate over the current address balance
       oldBalance = add(utxo.value, oldBalance)
@@ -1670,10 +1863,17 @@ const processDataLayerUtxos = async (
 
     // If the UTXO isn't present in the update UTXO set, then it is spent or dropped.
     // Remove it from the database if so
-    if (updatedUtxos[utxo.id] == null) {
+    if (!updatedUtxos.has(utxo.id)) {
       utxoIdsToRemove.push(utxo.id)
     }
   }
+
+  // Read this before anything is saved, so that a failed read changes nothing.
+  // Look at every UTXO in the reply, not only at the new ones, because the
+  // server that answered an earlier history query may not have had the
+  // transaction yet:
+  const isHistoryMissing =
+    refreshedAddress != null && (await hasMissingTx(common, utxos))
 
   // Remove any spent UTXOs that have confirmations
   await common.dataLayer.removeUtxos(utxoIdsToRemove)
@@ -1683,26 +1883,76 @@ const processDataLayerUtxos = async (
   //
 
   let newBalance = '0'
-  for (const utxo of Object.values(updatedUtxos)) {
+  for (const utxo of updatedUtxos.values()) {
     if (!utxo.spent) {
       // Accumulate over the new address balance
       newBalance = add(utxo.value, newBalance)
     }
-    // Save new UTXOs
-    await common.dataLayer.saveUtxo(utxo)
+    // Save new and changed UTXOs
+    const currentUtxo = currentUtxosById.get(utxo.id)
+    if (currentUtxo == null || !isSameUtxo(currentUtxo, utxo)) {
+      await common.dataLayer.saveUtxo(utxo)
+    }
   }
 
   //
   // Balance update
   //
 
-  // Address balance and emit address balance change event
-  if (newBalance !== oldBalance) {
+  // A confirmed transaction removes the UTXOs it spent without updating the
+  // address, so the stored balance can be wrong while the UTXOs are right:
+  const address = await common.dataLayer.fetchAddress(scriptPubkey)
+  const isUtxoChange = newBalance !== oldBalance
+  const isChanged =
+    isUtxoChange ||
+    (source === 'server' && newBalance !== (address?.balance ?? '0'))
+  if (isChanged) {
     common.log('address balance changed:', {
       scriptPubkey,
+      storedBalance: address?.balance,
       oldBalance,
       newBalance
     })
+
+    if (address == null) {
+      throw new Error('address not found when processing UTXO transactions')
+    }
+
+    await common.dataLayer.saveAddress({
+      ...address,
+      balance: newBalance,
+      used: address.used || isUtxoChange
+    })
+  }
+
+  // Without its transaction, a UTXO counts in the balance but cannot be spent,
+  // and the transaction list does not show where it came from. This asks once
+  // per refresh, because the answer can lack the transaction every time:
+  if (refreshedAddress != null && isHistoryMissing) {
+    const {
+      addressForTransactionsCache,
+      addressSubscribeCache
+    } = common.taskCache
+    const cacheItem = addressSubscribeCache[refreshedAddress]
+    // The engine may have stopped meanwhile:
+    if (cacheItem != null) {
+      await addToAddressForTransactionsCache(common, {
+        address: refreshedAddress,
+        changePath: cacheItem.path,
+        blockHeight: 0,
+        addressForTransactionsCache
+      })
+    }
+  }
+
+  // A running refresh reports the balances of the addresses it asked about.
+  // Its last address ends it, so tell it once everything is saved:
+  const isReportedByRefresh = common.refresher.recordBalance(
+    scriptPubkey,
+    newBalance,
+    source === 'server'
+  )
+  if (isChanged && !isReportedByRefresh) {
     common.emitter.emit(
       EngineEvent.ADDRESS_BALANCE_CHANGED,
       common.pluginInfo.currencyInfo.currencyCode,
@@ -1713,29 +1963,7 @@ const processDataLayerUtxos = async (
         }
       ]
     )
-
-    // Update balances for address that have this scriptPubkey
-    const address = await common.dataLayer.fetchAddress(scriptPubkey)
-
-    if (address == null) {
-      throw new Error('address not found when processing UTXO transactions')
-    }
-
-    await common.dataLayer.saveAddress({
-      ...address,
-      balance: newBalance,
-      used: true
-    })
   }
-
-  // Extend the lookahead first, as in processAddressForTransactions:
-  await setLookAhead(common).catch(err => {
-    common.log.error(err)
-    throw err
-  })
-
-  // Update the progress now that the UTXOs for an address have been processed
-  await common.updateProgressRatio(scriptPubkey, 'utxos')
 }
 
 /**
@@ -1761,9 +1989,11 @@ async function* processBlockbookUtxo(
   let script: string
   let redeemScript: string | undefined
 
-  // Function to call once we are finished
+  // Function to call once we are finished. If a newer reply has replaced the
+  // set meanwhile, nothing reads it any more.
   const done = (): void => {
-    const utxoData: UtxoData = {
+    const { utxoSet } = cacheItem
+    utxoSet.utxos.push({
       id: `${cacheItem.blockbookUtxo.txid}_${cacheItem.blockbookUtxo.vout}`,
       txid: cacheItem.blockbookUtxo.txid,
       vout: cacheItem.blockbookUtxo.vout,
@@ -1774,14 +2004,8 @@ async function* processBlockbookUtxo(
       scriptType,
       blockHeight: cacheItem.blockbookUtxo.height ?? -1,
       spent: false
-    }
-    addToDataLayerUtxoCache(
-      dataLayerUtxoCache,
-      cacheItem.path,
-      cacheItem.address.scriptPubkey,
-      cacheItem.requiredCount,
-      utxoData
-    )
+    })
+    utxoSet.full = utxoSet.utxos.length >= utxoSet.requiredCount
   }
 
   switch (purposeType) {
@@ -1812,16 +2036,16 @@ async function* processBlockbookUtxo(
 
             return true
           } catch (err) {
-            // If something went wrong, add the UTXO back to the queue
             common.log('error while processing Blockbook UTXO:', err)
-            const utxoId = `${cacheItem.blockbookUtxo.txid}_${cacheItem.blockbookUtxo.vout}`
-            blockbookUtxoCache[utxoId] = {
-              blockbookUtxo: cacheItem.blockbookUtxo,
-              processing: false,
-              path: cacheItem.path,
-              address: cacheItem.address,
-              requiredCount: cacheItem.requiredCount
+            // If something went wrong, add the UTXO back to the queue, unless
+            // a newer reply has replaced the set. It may have queued the same
+            // UTXO itself:
+            const { address, utxoSet } = cacheItem
+            if (dataLayerUtxoCache[address.scriptPubkey] !== utxoSet) {
+              return false
             }
+            const utxoId = `${cacheItem.blockbookUtxo.txid}_${cacheItem.blockbookUtxo.vout}`
+            blockbookUtxoCache[utxoId] = { ...cacheItem, processing: false }
             return false
           }
         } else {
@@ -1852,28 +2076,9 @@ async function* processBlockbookUtxo(
   return true
 }
 
-/**
- * This adds a UtxoData object to the DataLayerUtxoCache. It will mark the cache
- * with processing and full flags which tell the pickNextTask routine when to
- * process the UtxoData into the data-later.
- */
-const addToDataLayerUtxoCache = (
-  dataLayerUtxoCache: DataLayerUtxoCache,
-  path: ChangePath,
-  scriptPubkey: string,
-  requiredCount: number,
-  utxo?: UtxoData
-): void => {
-  const dataLayerUtxos = dataLayerUtxoCache[scriptPubkey] ?? {
-    utxos: [],
-    processing: false,
-    path,
-    full: false
-  }
-  if (utxo != null) dataLayerUtxos.utxos.push(utxo)
-  dataLayerUtxoCache[scriptPubkey] = dataLayerUtxos
-  dataLayerUtxos.full = dataLayerUtxos.utxos.length >= requiredCount
-}
+/** Whether an address has all its UTXOs gathered and is ready to process. */
+const hasFullUtxoSet = (dataLayerUtxoCache: DataLayerUtxoCache): boolean =>
+  Object.values(dataLayerUtxoCache).some(({ full }) => full)
 
 /**
  * This adds a pending timeout to the common.pendingTimeouts set.

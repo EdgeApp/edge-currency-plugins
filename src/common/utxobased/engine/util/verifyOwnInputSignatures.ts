@@ -2,7 +2,7 @@ import { Transaction } from 'altcoin-js'
 
 import { PluginInfo } from '../../../plugin/types'
 import { DataLayer } from '../../db/DataLayer'
-import { AddressData, TransactionData, UtxoData } from '../../db/types'
+import { TransactionData } from '../../db/types'
 import {
   BIP43PurposeTypeEnum,
   CannotVerifyInputError,
@@ -11,8 +11,7 @@ import {
 } from '../../keymanager/keymanager'
 import { getScriptTypeFromPurposeType, pathToPurposeType } from '../utils'
 import { UtxoWalletTools } from '../UtxoWalletTools'
-
-type StoredInput = TransactionData['inputs'][number]
+import { findOwnInputs } from './findOwnInputs'
 
 /**
  * - `none`: no input belongs to this wallet, so there is nothing to verify.
@@ -52,8 +51,6 @@ export interface VerifyOwnInputSignaturesArgs {
   tx: TransactionData
 }
 
-const ZERO_TXID = '0'.repeat(64)
-
 /**
  * The engine stores transactions as they are reported during sync. Before it
  * builds on one of those records (RBF acceleration rebuilds the spend from
@@ -68,37 +65,7 @@ export const verifyOwnInputSignatures = async (
   const { dataLayer, pluginInfo, walletTools, tx } = args
   const { coinInfo, engineInfo } = pluginInfo
 
-  // Which inputs are ours? Decide from our own tables: the address recorded
-  // for the input, or the outpoint itself if it is a UTXO we hold.
-  // One read of the UTXO table serves this check and the signature check
-  // below (an empty id list would fetch the whole table, hence the guard):
-  const outpointOf = (input: StoredInput): string =>
-    `${input.txId}_${input.outputIndex}`
-  const utxosByOutpoint = new Map<string, UtxoData>()
-  if (tx.inputs.length > 0) {
-    const utxos = await dataLayer.fetchUtxos({
-      utxoIds: tx.inputs.map(outpointOf)
-    })
-    for (const utxo of utxos) {
-      if (utxo != null) utxosByOutpoint.set(utxo.id, utxo)
-    }
-  }
-  const ownInputs: Array<{
-    input: StoredInput
-    address: AddressData
-    utxo?: UtxoData
-  }> = []
-  for (const input of tx.inputs) {
-    if (input.txId === ZERO_TXID) continue // coinbase or private spend
-    const utxo = utxosByOutpoint.get(outpointOf(input))
-    let address = await dataLayer.fetchAddress(input.scriptPubkey)
-    if (address?.path == null) {
-      if (utxo == null) continue
-      address = await dataLayer.fetchAddress(utxo.scriptPubkey)
-    }
-    if (address?.path == null) continue
-    ownInputs.push({ input, address, utxo })
-  }
+  const ownInputs = await findOwnInputs(dataLayer, tx)
   if (ownInputs.length === 0) return { status: 'none' }
 
   if (tx.hex === '') {
