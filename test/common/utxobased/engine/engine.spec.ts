@@ -477,6 +477,26 @@ describe('engine.spec', function () {
         this.timeout(5000)
         const tx = await engine.makeSpend(spendAtRate('1.8'))
         assert.equal(tx.feeRateUsed?.satPerVByte, 1.8)
+        assert.strictEqual(tx.feeRateUsed?.satPerByte, '1.8')
+      })
+
+      it('Should pin a preset rate when feeRateUsed comes back as the custom fee', async function () {
+        this.timeout(5000)
+        const { spendTargets } = spendAtRate('1.8')
+        const first = await engine.makeSpend({
+          tokenId: null,
+          networkFeeOption: 'standard',
+          spendTargets
+        })
+        const pinned = await engine.makeSpend({
+          tokenId: null,
+          networkFeeOption: 'custom',
+          customNetworkFee: first.feeRateUsed,
+          spendTargets
+        })
+        assert.notEqual(first.feeRateUsed?.satPerByte, undefined)
+        assert.equal(pinned.networkFee, first.networkFee)
+        assert.deepEqual(pinned.feeRateUsed, first.feeRateUsed)
       })
 
       it('Should charge more than 1 sat/vB and less than 2 sat/vB', async function () {

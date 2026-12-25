@@ -413,6 +413,9 @@ describe('own-spend guards in the engine', function () {
       if (replacement == null) throw new Error('expected a replacement')
       expect(warnings).to.deep.equal([])
       expect(replacement.otherParams?.replacedTxid).to.equal(record.txid)
+      expect(replacement.feeRateUsed?.satPerByte).to.equal(
+        String(replacement.feeRateUsed?.satPerVByte)
+      )
       expect(replacement.spendTargets).to.deep.equal([
         {
           currencyCode: 'BTC',
