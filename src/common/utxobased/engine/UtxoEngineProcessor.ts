@@ -7,6 +7,7 @@ import {
   EdgeTransaction
 } from 'edge-core-js/types'
 
+import { sanitizeUri } from '../../../util/sanitizeUri'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import {
   AddressPath,
@@ -256,6 +257,14 @@ export function makeUtxoEngineProcessor(
 
   const lock = new AwaitLock()
 
+  // Counts the stops. Work that began before a stop is stale once this moves,
+  // and must not write caches, addresses or balances for the next start:
+  let stopCount = 0
+  const makeStaleCheck = (): (() => boolean) => {
+    const count = stopCount
+    return () => count !== stopCount
+  }
+
   const serverStates = makeServerStates({
     engineEmitter: emitter,
     initOptions,
@@ -277,6 +286,7 @@ export function makeUtxoEngineProcessor(
     reopenAddresses,
     updateProgressRatio,
     updateSeenTxCheckpoint,
+    makeStaleCheck,
     io,
     log,
     maxSeenTxBlockHeight: 0,
@@ -290,19 +300,26 @@ export function makeUtxoEngineProcessor(
     return pickNextTask(common, serverUri)
   })
 
-  let running = false
-  const run = async (): Promise<void> => {
-    if (running) return
-    running = true
+  const loadAddresses = async (): Promise<void> => {
+    const isStale = makeStaleCheck()
+    await initializeAddressSubscriptions(isStale)
+    if (isStale()) return
+    await setLookAhead(common)
+  }
 
-    try {
-      await initializeAddressSubscriptions()
-      await setLookAhead(common)
-    } catch (error: unknown) {
-      // Let the next call try again instead of skipping the initialization:
-      running = false
-      throw error
+  // The addresses load once per start. Every caller waits for that one load:
+  let runPromise: Promise<void> | undefined
+  const run = async (): Promise<void> => {
+    if (runPromise == null) {
+      const isStale = makeStaleCheck()
+      runPromise = loadAddresses().catch((error: unknown) => {
+        // Let the next call try again instead of skipping the initialization.
+        // After a stop the promise belongs to the next run:
+        if (!isStale()) runPromise = undefined
+        throw error
+      })
     }
+    await runPromise
   }
 
   emitter.on(
@@ -310,9 +327,11 @@ export function makeUtxoEngineProcessor(
     async (_uri: string, _blockHeight: number): Promise<void> => {
       // Add all unconfirmed transactions to the cache to check if these
       // transactions have been confirmed:
+      const isStale = makeStaleCheck()
       const txs = await dataLayer.fetchTransactions({
         blockHeight: 0
       })
+      if (isStale()) return
       for (const tx of txs) {
         if (tx == null) continue
         taskCache.transactionUpdateCache[tx.txid] = {
@@ -331,7 +350,7 @@ export function makeUtxoEngineProcessor(
     const requeued = reopenAddresses(
       Object.keys(taskCache.addressSubscribeCache)
     )
-    log(`${uri} dropped, re-queued ${requeued} addresses`)
+    log(`${sanitizeUri(uri)} dropped, re-queued ${requeued} addresses`)
   })
 
   emitter.on(
@@ -386,7 +405,9 @@ export function makeUtxoEngineProcessor(
   // Initialize the addressSubscribeCache with the existing addresses already
   // processed by the DataLayer. This happens only once before any call to
   // setLookAhead.
-  const initializeAddressSubscriptions = async (): Promise<void> => {
+  const initializeAddressSubscriptions = async (
+    isStale: () => boolean
+  ): Promise<void> => {
     const addressBalanceChanges: Array<{
       scriptPubkey: string
       balance: string
@@ -416,8 +437,12 @@ export function makeUtxoEngineProcessor(
             changeIndex: branch,
             addressIndex
           }
-          const addressData =
-            (await dataLayer.fetchAddress(path)) ?? (await repairAddress(path))
+          let addressData = await dataLayer.fetchAddress(path)
+          if (isStale()) return
+          if (addressData == null) {
+            addressData = await repairAddress(path)
+            if (isStale()) return
+          }
           const { address } = walletTools.scriptPubkeyToAddress({
             changePath,
             scriptPubkey: addressData.scriptPubkey
@@ -447,21 +472,43 @@ export function makeUtxoEngineProcessor(
     )
   }
 
+  const startOnce = async (): Promise<void> => {
+    const isStale = makeStaleCheck()
+    progressByScriptPubkey.clear()
+    processedPercent = 0
+
+    await run()
+    // A stop during that wait (a logout while the addresses load) leaves the
+    // connections to the next start:
+    if (isStale()) return
+    serverStates.start()
+    serverStates.refillServers()
+  }
+  let startPromise: Promise<void> | undefined
+
   return {
     processedPercent,
     async start(): Promise<void> {
-      progressByScriptPubkey.clear()
-      processedPercent = 0
-
-      await run()
-      serverStates.refillServers()
+      // The engine and a server settings change can both start the processor.
+      // The second call joins the first, since starting over would discard the
+      // sync progress and refill before the addresses have loaded:
+      if (startPromise == null) {
+        const isStale = makeStaleCheck()
+        startPromise = startOnce().catch((error: unknown) => {
+          if (!isStale()) startPromise = undefined
+          throw error
+        })
+      }
+      await startPromise
     },
 
     async stop(): Promise<void> {
+      stopCount++
+      startPromise = undefined
+      runPromise = undefined
       serverStates.stop()
       clearTaskCache()
       clearPendingTimeouts()
-      running = false
     },
 
     async getFreshAddress({
@@ -557,6 +604,9 @@ export function makeUtxoEngineProcessor(
       return transaction.txid
     },
     refillServers(): void {
+      // Does nothing until the addresses load, when the start turns the server
+      // states on. A server that connected before then would sync against a
+      // partial address list:
       serverStates.refillServers()
     },
     getServerList(): string[] {
@@ -627,7 +677,9 @@ export function makeUtxoEngineProcessor(
 
         await processDataLayerUtxos(common, {
           scriptPubkey,
-          utxos: combinedUtxos
+          utxos: combinedUtxos,
+          // These come from a send the user made, not from a sync:
+          keepAfterStop: true
         })
       }
     }
@@ -739,6 +791,8 @@ interface CommonParams {
     process: AddressProcess
   ) => Promise<void>
   updateSeenTxCheckpoint: () => void
+  /** Makes a check that turns true once the processor stops. */
+  makeStaleCheck: () => () => boolean
   io: EdgeIo
   log: EdgeLog
   maxSeenTxBlockHeight: number
@@ -800,6 +854,8 @@ interface TransactionUpdateCache {
 }
 
 const setLookAhead = async (common: CommonParams): Promise<void> => {
+  const isStale = common.makeStaleCheck()
+
   // Wait for the lock to be released before continuing invocation.
   // This is to ensure that setLockAhead is not called while the lock is held.
   await common.lock.acquireAsync()
@@ -811,6 +867,7 @@ const setLookAhead = async (common: CommonParams): Promise<void> => {
         format
       )
       for (const branch of branches) {
+        if (isStale()) return
         await deriveKeys({ format, changeIndex: branch })
       }
     }
@@ -831,6 +888,7 @@ const setLookAhead = async (common: CommonParams): Promise<void> => {
     let lookAheadIndex = lastUsedIndex + common.pluginInfo.engineInfo.gapLimit
     let nextAddressIndex = totalAddressCount
     while (nextAddressIndex <= lookAheadIndex) {
+      if (isStale()) return
       const path: AddressPath = {
         ...changePath,
         addressIndex: nextAddressIndex
@@ -860,6 +918,7 @@ const setLookAhead = async (common: CommonParams): Promise<void> => {
       nextAddressIndex = common.dataLayer.numAddressesByFormatPath(changePath)
     }
 
+    if (isStale()) return
     // Add all the addresses to the subscribe cache for registering subscriptions later
     addToAddressSubscribeCache(
       common.taskCache,
@@ -891,6 +950,7 @@ const addToAddressForTransactionsCache = async (
     addressForTransactionsCache: AddressForTransactionsCache
   }
 ): Promise<void> => {
+  const isStale = common.makeStaleCheck()
   const { address, changePath, addressForTransactionsCache } = args
   let { blockHeight } = args
   // Fetch the blockHeight for the address from the database
@@ -900,6 +960,7 @@ const addToAddressForTransactionsCache = async (
     const { lastQueriedBlockHeight = 0 } =
       (await common.dataLayer.fetchAddress(scriptPubkey)) ?? {}
     blockHeight = lastQueriedBlockHeight
+    if (isStale()) return
   }
 
   addressForTransactionsCache[address] = {
@@ -948,13 +1009,22 @@ export async function* pickNextTask(
   const serverState = common.serverStates.getServerState(serverUri)
   if (serverState == null) return false
 
+  // Turns false once this connection is gone, even if another one to the same
+  // server has replaced it. The tasks left then belong to other connections:
+  const isConnectionCurrent = (): boolean =>
+    common.serverStates.getServerState(serverUri) === serverState
+
   // Re-query the addresses whose history came from Electrum, now that a
   // Blockbook server can answer with their transactions:
   const { electrumHistoryAddresses } = common
   if (!isElectrumUri(serverUri) && electrumHistoryAddresses.size > 0) {
     const reopened = common.reopenAddresses(electrumHistoryAddresses)
     electrumHistoryAddresses.clear()
-    common.log(`${serverUri} re-queued ${reopened} addresses Electrum answered`)
+    common.log(
+      `${sanitizeUri(
+        serverUri
+      )} re-queued ${reopened} addresses Electrum answered`
+    )
   }
 
   // subscribe all servers to new blocks
@@ -975,7 +1045,10 @@ export async function* pickNextTask(
           scriptPubkey,
           utxos: cacheItem.utxos
         })
-        removeItem(dataLayerUtxoCache, scriptPubkey)
+        // A restart during the wait may have queued this address again:
+        if (dataLayerUtxoCache[scriptPubkey] === cacheItem) {
+          removeItem(dataLayerUtxoCache, scriptPubkey)
+        }
         return true
       }
     }
@@ -1005,6 +1078,7 @@ export async function* pickNextTask(
         serverUri,
         cacheItem
       })
+      if (!isConnectionCurrent()) return false
     }
   }
 
@@ -1026,6 +1100,7 @@ export async function* pickNextTask(
         serverState,
         serverUri
       })
+      if (!isConnectionCurrent()) return false
     }
   }
 
@@ -1065,6 +1140,7 @@ export async function* pickNextTask(
         blockHeight,
         addressForTransactionsCache
       })
+      if (!isConnectionCurrent()) return false
       cacheItem.processing = true
     }
 
@@ -1093,6 +1169,7 @@ export async function* pickNextTask(
           serverUri,
           txId
         })
+        if (!isConnectionCurrent()) return false
       }
     }
     // This condition prevents infinite loops
@@ -1115,6 +1192,7 @@ export async function* pickNextTask(
           serverUri,
           txId
         })
+        if (!isConnectionCurrent()) return false
       }
     }
     // This condition prevents infinite loops
@@ -1140,6 +1218,7 @@ export async function* pickNextTask(
         serverState,
         serverUri
       })
+      if (!isConnectionCurrent()) return false
     }
   }
 
@@ -1160,6 +1239,7 @@ async function* processTransactionsSpecificUpdate(
     txId: string
   }
 ): WsTaskAsyncGenerator<unknown> {
+  const isStale = common.makeStaleCheck()
   const { serverState, serverUri, txId } = args
   try {
     const txResponse: unknown = yield* common.serverStates.transactionSpecialQueryTask(
@@ -1168,6 +1248,7 @@ async function* processTransactionsSpecificUpdate(
     )
     // Grab tx to update it
     const txs = await common.dataLayer.fetchTransactions({ txId })
+    if (isStale()) return false
     let tx = txs[0]
     if (tx == null) return true
 
@@ -1197,6 +1278,7 @@ async function* processTransactionsSpecificUpdate(
 
     return true
   } catch (err) {
+    if (isStale()) return false
     console.error(err)
     common.log('error while processing transaction specific update:', err)
     common.taskCache.transactionSpecificUpdateCache[txId] = {
@@ -1220,6 +1302,7 @@ async function* processCheckTransactionConfirmation(
     txId: string
   }
 ): WsTaskAsyncGenerator<TransactionResponse> {
+  const isStale = common.makeStaleCheck()
   const { serverState, serverUri, txId } = args
 
   try {
@@ -1227,6 +1310,7 @@ async function* processCheckTransactionConfirmation(
       serverUri,
       txId
     )
+    if (isStale()) return false
     // check if blockbook tx is still not confirmed, if so, don't change anything
     if (txResponse.blockHeight < 1) return false
     // Create new tx from raw tx
@@ -1234,16 +1318,19 @@ async function* processCheckTransactionConfirmation(
     // Remove any existing input utxos from the dataLayer
     for (const input of tx.inputs) {
       await common.dataLayer.removeUtxos([`${input.txId}_${input.outputIndex}`])
+      if (isStale()) return false
     }
     // Update output utxos's blockHeight any existing input utxos from the dataLayer
     const utxoIds = tx.outputs.map(output => `${tx.txid}_${output.n}`)
     const utxos = await common.dataLayer.fetchUtxos({
       utxoIds
     })
+    if (isStale()) return false
     for (const utxo of utxos) {
       if (utxo == null) continue
       utxo.blockHeight = tx.blockHeight
       await common.dataLayer.saveUtxo(utxo)
+      if (isStale()) return false
     }
     // Process and save new tx
     const processedTx = await common.dataLayer.saveTransaction({
@@ -1261,6 +1348,7 @@ async function* processCheckTransactionConfirmation(
       { isNew: false, transaction: edgeTx }
     ])
 
+    if (isStale()) return false
     if (needsTxSpecific(common)) {
       // Add task to grab transactionSpecific payload
       common.taskCache.transactionSpecificUpdateCache[txId] = {
@@ -1273,6 +1361,7 @@ async function* processCheckTransactionConfirmation(
 
     return true
   } catch (err) {
+    if (isStale()) return false
     console.error(err)
     common.log('error while processing transaction update:', err)
     // Delay putting the transaction back into the cache to avoid thrashing
@@ -1304,6 +1393,7 @@ export async function* processAddressForTransactions(
     serverUri: string
   }
 ): WsTaskAsyncGenerator<AddressResponse> {
+  const isStale = common.makeStaleCheck()
   const { address, cacheItem, serverState, serverUri } = args
   const { page = 1, blockHeight } = cacheItem
   const addressForTransactionsCache =
@@ -1311,6 +1401,7 @@ export async function* processAddressForTransactions(
 
   const scriptPubkey = common.walletTools.addressToScriptPubkey(address)
   const addressData = await common.dataLayer.fetchAddress(scriptPubkey)
+  if (isStale()) return false
   if (addressData == null) {
     throw new Error(`could not find address with script pubkey ${scriptPubkey}`)
   }
@@ -1336,6 +1427,7 @@ export async function* processAddressForTransactions(
         page
       }
     )
+    if (isStale()) return false
     const {
       transactions = [],
       txs,
@@ -1383,13 +1475,17 @@ export async function* processAddressForTransactions(
         })
         if (verification.status === 'invalid') {
           common.log.warn(
-            `Ignoring unconfirmed transaction ${tx.txid} from ${serverUri}: ` +
-              verification.reason
+            `Ignoring unconfirmed transaction ${tx.txid} from ${sanitizeUri(
+              serverUri
+            )}: ` + verification.reason
           )
           continue
         }
       }
 
+      // The address keeps its old lastQueriedBlockHeight, so the next start
+      // fetches the rest again:
+      if (isStale()) return false
       const processedTx = await common.dataLayer.saveTransaction({
         tx,
         scriptPubkeys: [scriptPubkey]
@@ -1414,6 +1510,7 @@ export async function* processAddressForTransactions(
         { isNew, transaction: edgeTx }
       ])
 
+      if (isStale()) return false
       if (edgeTx.blockHeight > common.maxSeenTxBlockHeight) {
         common.maxSeenTxBlockHeight = edgeTx.blockHeight
       }
@@ -1425,6 +1522,9 @@ export async function* processAddressForTransactions(
         }
       }
     }
+
+    // The last transaction may have been skipped after a wait:
+    if (isStale()) return false
 
     // Make sure to update the seenTxCheckpoint after processing the transactions
     common.updateSeenTxCheckpoint()
@@ -1447,6 +1547,7 @@ export async function* processAddressForTransactions(
 
     // Save/update the fully-processed address
     await common.dataLayer.saveAddress(addressData)
+    if (isStale()) return false
 
     // Electrum saved no transactions, so a Blockbook server queries this
     // address again once one is picking tasks:
@@ -1455,6 +1556,7 @@ export async function* processAddressForTransactions(
     // Extend the lookahead before counting progress, so any addresses it adds
     // are in the total before this address's flag can bring the ratio to 1:
     await setLookAhead(common)
+    if (isStale()) return false
 
     // Update the progress now that the transactions for an address have processed
     await common.updateProgressRatio(scriptPubkey, 'txs')
@@ -1464,6 +1566,7 @@ export async function* processAddressForTransactions(
 
     return true
   } catch (err) {
+    if (isStale()) return false
     // Log the error for debugging purposes without crashing the engine
     // This will cause frozen wallet syncs
     console.error(err)
@@ -1584,6 +1687,7 @@ async function* processAddressForUtxos(
     serverUri: string
   }
 ): WsTaskAsyncGenerator<AddressUtxosResponse> {
+  const isStale = common.makeStaleCheck()
   const { address, cacheItem, serverState, serverUri } = args
   const {
     addressForUtxosCache,
@@ -1597,6 +1701,7 @@ async function* processAddressForUtxos(
     )
     const scriptPubkey = common.walletTools.addressToScriptPubkey(address)
     const addressData = await common.dataLayer.fetchAddress(scriptPubkey)
+    if (isStale()) return false
     if (addressData == null || addressData.path == null) {
       return true
     }
@@ -1627,6 +1732,7 @@ async function* processAddressForUtxos(
 
     return true
   } catch (err: unknown) {
+    if (isStale()) return false
     console.error(err)
     common.log('error while processing address for UTXOs:', err)
     addressForUtxosCache[address] = { ...cacheItem, processing: false }
@@ -1643,31 +1749,36 @@ const processDataLayerUtxos = async (
   args: {
     scriptPubkey: string
     utxos: UtxoData[]
+    /** Save the UTXOs and the balance even when the engine stops meanwhile. */
+    keepAfterStop?: boolean
   }
 ): Promise<void> => {
-  const { utxos, scriptPubkey } = args
+  const isStale = common.makeStaleCheck()
+  const { keepAfterStop = false, utxos, scriptPubkey } = args
+  // A resync clears the store right after its stop, so nothing from before
+  // may land there. Leaving halfway is safe: the next sync compares against
+  // the stored balance, and corrects one that fell behind its UTXOs.
+  const mustLeave = (): boolean => !keepAfterStop && isStale()
 
   const updatedUtxos: { [utxoId: string]: UtxoData } = Object.fromEntries(
     [...utxos].map(utxo => [utxo.id, utxo])
   )
   const utxoIdsToRemove: string[] = []
   const currentUtxos = await common.dataLayer.fetchUtxos({ scriptPubkey })
+  if (mustLeave()) return
+  const storedAddress = await common.dataLayer.fetchAddress(scriptPubkey)
+  if (mustLeave()) return
 
   //
   // Modify existing UTXO set
   //
 
-  let oldBalance = '0'
+  const oldBalance = storedAddress?.balance ?? '0'
   for (const utxo of currentUtxos) {
     if (utxo == null)
       throw new Error(
         'Unexpected undefined utxo when processing unspent transactions'
       )
-    if (!utxo.spent) {
-      // Accumulate over the current address balance
-      oldBalance = add(utxo.value, oldBalance)
-    }
-
     // If the UTXO isn't present in the update UTXO set, then it is spent or dropped.
     // Remove it from the database if so
     if (updatedUtxos[utxo.id] == null) {
@@ -1677,6 +1788,7 @@ const processDataLayerUtxos = async (
 
   // Remove any spent UTXOs that have confirmations
   await common.dataLayer.removeUtxos(utxoIdsToRemove)
+  if (mustLeave()) return
 
   //
   // Save updated UTXO set
@@ -1690,6 +1802,7 @@ const processDataLayerUtxos = async (
     }
     // Save new UTXOs
     await common.dataLayer.saveUtxo(utxo)
+    if (mustLeave()) return
   }
 
   //
@@ -1714,10 +1827,14 @@ const processDataLayerUtxos = async (
       ]
     )
 
-    // Update balances for address that have this scriptPubkey
+    // Update balances for address that have this scriptPubkey. Read it again,
+    // since a query that ran meanwhile may have changed its other fields:
     const address = await common.dataLayer.fetchAddress(scriptPubkey)
+    if (mustLeave()) return
 
     if (address == null) {
+      // A resync cleared the store, and will find these UTXOs again:
+      if (isStale()) return
       throw new Error('address not found when processing UTXO transactions')
     }
 
@@ -1728,11 +1845,13 @@ const processDataLayerUtxos = async (
     })
   }
 
+  if (isStale()) return
   // Extend the lookahead first, as in processAddressForTransactions:
   await setLookAhead(common).catch(err => {
     common.log.error(err)
     throw err
   })
+  if (isStale()) return
 
   // Update the progress now that the UTXOs for an address have been processed
   await common.updateProgressRatio(scriptPubkey, 'utxos')
@@ -1751,6 +1870,7 @@ async function* processBlockbookUtxo(
     cacheItem: BlockbookUtxoCache[string]
   }
 ): WsTaskAsyncGenerator<TransactionResponse> {
+  const isStale = common.makeStaleCheck()
   const { serverUri, cacheItem } = args
   const { blockbookUtxoCache, dataLayerUtxoCache } = common.taskCache
   const purposeType = pathToPurposeType(
@@ -1796,6 +1916,7 @@ async function* processBlockbookUtxo(
         const [tx] = await common.dataLayer.fetchTransactions({
           txId: cacheItem.blockbookUtxo.txid
         })
+        if (isStale()) return false
         if (tx == null) {
           try {
             const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
@@ -1803,6 +1924,7 @@ async function* processBlockbookUtxo(
               cacheItem.blockbookUtxo.txid
             )
 
+            if (isStale()) return false
             const processedTx = processTransactionResponse(common, {
               txResponse
             })
@@ -1812,6 +1934,7 @@ async function* processBlockbookUtxo(
 
             return true
           } catch (err) {
+            if (isStale()) return false
             // If something went wrong, add the UTXO back to the queue
             common.log('error while processing Blockbook UTXO:', err)
             const utxoId = `${cacheItem.blockbookUtxo.txid}_${cacheItem.blockbookUtxo.vout}`
