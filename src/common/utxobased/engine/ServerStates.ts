@@ -1,7 +1,9 @@
-import { asBoolean, asObject } from 'cleaners'
+import { asBoolean, asJSON, asMaybe, asObject, asString } from 'cleaners'
 import { EdgeIo, EdgeLog, EdgeTransaction } from 'edge-core-js/types'
 import { parse } from 'uri-js'
 
+import { readErrorText, truncateErrorText } from '../../../util/readErrorText'
+import { sanitizeUri } from '../../../util/sanitizeUri'
 import { withTimeout } from '../../../util/withTimeout'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import { PluginState } from '../../plugin/PluginState'
@@ -174,6 +176,9 @@ const asBlockbookHealth = asObject({
   })
 })
 
+/** The body Blockbook's REST API sends with a non-ok status. */
+const asBlockbookHttpError = asJSON(asObject({ error: asString }))
+
 export function makeServerStates(config: ServerStateConfig): ServerStates {
   const {
     engineEmitter,
@@ -214,14 +219,18 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     return host == null ? undefined : httpUriByHost[host]
   }
 
+  // Servers whose last health probe failed. Each logs its first failure only,
+  // until a probe succeeds again:
+  const failingProbes = new Set<string>()
+
   const probeServerHealth = async (uri: string): Promise<ServerHealth> => {
     const httpUri = findHttpTwin(uri)
     if (httpUri == null) return 'unknown'
     const probe = async (): Promise<ServerHealth> => {
       const response = await io.fetchCors(`${httpUri}/api/`, { method: 'GET' })
       if (!response.ok) {
-        log.warn(`${uri} health probe: HTTP ${response.status}`)
-        return 'unknown'
+        const text = await readErrorText(response)
+        throw new Error(`HTTP ${response.status} ${text}`)
       }
       const { blockbook } = asBlockbookHealth(await response.json())
       return blockbook.inSync ? 'healthy' : 'unhealthy'
@@ -229,13 +238,18 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     try {
       // The bound covers the body too; a server can send its headers and
       // then stall:
-      return await withTimeout(
+      const health = await withTimeout(
         probe(),
         healthProbeTimeoutMs,
-        `Timeout for health probe to ${httpUri}`
+        `Timeout for health probe to ${sanitizeUri(httpUri)}`
       )
+      failingProbes.delete(uri)
+      return health
     } catch (error: unknown) {
-      log.warn(`${uri} health probe failed: ${String(error)}`)
+      if (!failingProbes.has(uri)) {
+        failingProbes.add(uri)
+        log.warn(`${sanitizeUri(uri)} health probe failed:`, error)
+      }
       return 'unknown'
     }
   }
@@ -250,14 +264,14 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
   const dropServer = (uri: string, reason: string): void => {
     const serverState = serverStatesCache[uri]
     if (serverState == null) return
-    log.warn(`${uri} dropped: ${reason}`)
+    log.warn(`${sanitizeUri(uri)} dropped: ${reason}`)
     // Keep the refill from picking it straight back; its score is still
     // near the top since it answered every ping:
     pluginState.quarantineServer(uri)
     pluginState.serverScoreDown(uri)
     removeItem(serverStatesCache, uri)
     serverState.blockbook.disconnect().catch((error: unknown) => {
-      log.error(`${uri} disconnect failed: ${String(error)}`)
+      log.error(`${sanitizeUri(uri)} disconnect failed:`, error)
     })
     reconnect()
     // Let the engine re-query anything this server answered:
@@ -277,6 +291,10 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
         (state.health === 'healthy' || state.health === 'unknown')
     )
 
+  // The out-of-sync server kept for lack of a better one, logged when it
+  // becomes that and not on every check:
+  let staleLegUri: string | undefined
+
   /**
    * Drops every server known to be out of sync, as long as the wallet keeps
    * at least one usable connection. A stale server that is the only leg is
@@ -288,18 +306,23 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
    * server that could replace them.
    */
   const dropUnhealthyServers = (): void => {
-    let isStaleLegKept = false
+    let keptUri: string | undefined
     for (const [uri, state] of Object.entries(serverStatesCache)) {
       if (state.health !== 'unhealthy') continue
-      if (!hasUsablePeer(uri) && !isStaleLegKept) {
-        log.warn(
-          `${uri} reports inSync: false but is the only usable connection`
-        )
-        isStaleLegKept = true
+      if (!hasUsablePeer(uri) && keptUri == null) {
+        if (staleLegUri !== uri) {
+          log.warn(
+            `${sanitizeUri(
+              uri
+            )} reports inSync: false but is the only usable connection`
+          )
+        }
+        keptUri = uri
         continue
       }
       dropServer(uri, 'Blockbook reports inSync: false')
     }
+    staleLegUri = keptUri
   }
 
   const checkServerHealth = (uri: string): void => {
@@ -316,7 +339,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
         // The connection may have gone away while the probe was in flight:
         if (serverState == null) return
         if (serverState.health !== health) {
-          log(`${uri} health: ${serverState.health} -> ${health}`)
+          log(`${sanitizeUri(uri)} health: ${serverState.health} -> ${health}`)
         }
         serverState.health = health
         // This result may make this server droppable, or make it the peer
@@ -324,10 +347,10 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
         dropUnhealthyServers()
       })
       .catch((error: unknown) => {
-        log.error(`${uri} health check failed: ${String(error)}`)
+        log.error(`${sanitizeUri(uri)} health check failed:`, error)
       })
   }
-  let isEngineOn: boolean = true
+  let isEngineOn: boolean = false
   let serverList: string[] = []
   let reconnectCounter = 0
   // Servers whose last connection failed. A server that stays down logs its
@@ -346,7 +369,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     socketEmitter.on(SocketEvent.CONNECTION_OPEN, (uri: string) => {
       reconnectCounter = 0
       failingServers.delete(uri)
-      log(`${uri} ** Connected **`)
+      log(`${sanitizeUri(uri)} ** Connected **`)
     })
     socketEmitter.on(
       SocketEvent.CONNECTION_CLOSE,
@@ -359,11 +382,15 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
         removeItem(serverStatesCache, uri)
 
         if (error == null) {
-          log(`${uri} onClose`)
+          log(`${sanitizeUri(uri)} onClose`)
         } else {
           if (!failingServers.has(uri)) {
             failingServers.add(uri)
-            log(`${uri} onClose !! Connection ERROR !! ${error.message}`)
+            log(
+              `${sanitizeUri(uri)} onClose !! Connection ERROR !! ${
+                error.message
+              }`
+            )
           }
           pluginState.serverScoreDown(uri)
         }
@@ -385,7 +412,9 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     EngineEvent.NEW_ADDRESS_TRANSACTION,
     (uri: string, newTx: SubscribeAddressResponse) => {
       log(
-        `${uri} received received new transaction with id ${newTx.tx.txid} to address ${newTx.address}`
+        `${sanitizeUri(uri)} received received new transaction with id ${
+          newTx.tx.txid
+        } to address ${newTx.address}`
       )
       const serverState = serverStatesCache[uri]
       if (serverState != null) {
@@ -396,7 +425,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
   engineEmitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
     (uri: string, blockHeight: number) => {
-      log(`${uri} block height changed to ${blockHeight}`)
+      log(`${sanitizeUri(uri)} block height changed to ${blockHeight}`)
       const serverState = serverStatesCache[uri]
       // The connection may already be gone, as the sibling handler above
       // allows for:
@@ -442,7 +471,10 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     if (serverList.length === 0) {
       serverList = pluginState.getLocalServers(NEW_CONNECTIONS, includePatterns)
     }
-    log(`refillServers: Top ${NEW_CONNECTIONS} servers:`, serverList)
+    log(
+      `refillServers: Top ${NEW_CONNECTIONS} servers:`,
+      serverList.map(sanitizeUri)
+    )
     let chanceToBePicked = 1.25
     while (Object.keys(serverStatesCache).length < MAX_CONNECTIONS) {
       if (serverList.length === 0) break
@@ -477,17 +509,18 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
 
       // Blockbook instance variable
       let blockbook: Blockbook
-      const socketEmitter = makeSocketEmitter(
-        () => serverStatesCache[uri]?.blockbook === blockbook
-      )
+      const isCurrent = (): boolean =>
+        serverStatesCache[uri]?.blockbook === blockbook
+      const socketEmitter = makeSocketEmitter(isCurrent)
 
       // Queue space callback
       async function* taskGeneratorFn(): AsyncGenerator<
         WsTask<unknown> | boolean,
         boolean
       > {
-        // Exit if the connection is no longer active
-        if (uri == null || !(uri in serverStatesCache)) return false
+        // Exit if the connection is no longer active. A new connection to the
+        // same server has its own generator:
+        if (uri == null || !isCurrent()) return false
 
         const generator = pickNextTaskCB(uri)
 
@@ -503,12 +536,6 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
 
           const task = result.value
 
-          if (typeof task !== 'boolean') {
-            const taskMessage = `${task.method} params: ${JSON.stringify(
-              task.params
-            )}`
-            log(`${uri} nextTask: ${taskMessage}`)
-          }
           try {
             const nextValue = yield task
             result = await generator.next(nextValue)
@@ -560,6 +587,21 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       // Initialize blockbook connection for server
       blockbook
         .connect()
+        .catch((error: unknown) => {
+          // Refused before a socket existed, such as for a missing API key.
+          // No close event will come, so give the slot to another server:
+          if (isCurrent()) {
+            pluginState.quarantineServer(uri)
+            pluginState.serverScoreDown(uri)
+            removeItem(serverStatesCache, uri)
+            reconnect()
+          }
+          // Stops the keep-alive timer, which runs from creation:
+          blockbook.disconnect().catch((e: unknown) => {
+            log.error(String(e))
+          })
+          throw error
+        })
         .then(async () => {
           // This connection is now open and counts as a usable peer, which
           // may be what a stale server kept for lack of one was waiting on.
@@ -570,6 +612,8 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
           // Fetch block height from blockbook server
           const startTime = Date.now()
           const { bestHeight: blockHeight } = await blockbook.fetchInfo()
+          // The connection may have gone away while it answered:
+          if (!isCurrent()) return
           log('height:', blockHeight)
 
           // Update server state
@@ -606,13 +650,18 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     }
   }
 
+  const requireServerState = (uri: string): ServerState => {
+    const serverState = serverStatesCache[uri]
+    if (serverState == null)
+      throw new Error(`No blockbook connection with ${sanitizeUri(uri)}`)
+    return serverState
+  }
+
   const deferredWithServerScoring = <T>(
     serverUri: string,
     deferred: Deferred<T>
   ): Deferred<T> => {
-    const serverState = serverStatesCache[serverUri]
-    if (serverState == null)
-      throw new Error(`No blockbook connection with ${serverUri}`)
+    requireServerState(serverUri)
 
     const queryTime = Date.now()
     const deferredWithScoring = new Deferred<T>()
@@ -634,9 +683,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     serverUri: string,
     generator: Generator<T, R>
   ): Generator<T, R> {
-    const serverState = serverStatesCache[serverUri]
-    if (serverState == null)
-      throw new Error(`No blockbook connection with ${serverUri}`)
+    requireServerState(serverUri)
 
     const queryTime = Date.now()
     let result: R
@@ -687,8 +734,15 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
               body: transaction.signedTx
             })
             if (!response.ok) {
+              const text = await response.text()
+              // The server's own reason, worded as the socket reports it:
+              const reason = asMaybe(asBlockbookHttpError)(text)?.error
               throw new Error(
-                `Failed to broadcast transaction via Blockbook: HTTP ${response.status}`
+                reason != null
+                  ? `Blockbook Error: ${reason}`
+                  : `Failed to broadcast transaction via Blockbook: HTTP ${
+                      response.status
+                    } ${truncateErrorText(text)}`
               )
             }
             const json = await response.json()
@@ -755,20 +809,24 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
           if (resolved) return
           resolved = true
           if (secondWaveTimer != null) clearTimeout(secondWaveTimer)
-          log(`broadcastTx succeeded via ${uri}: ${txid}`)
+          log(`broadcastTx succeeded via ${sanitizeUri(uri)}: ${txid}`)
           resolve(txid)
         }
         const onFailure = (uri: string, error: unknown): void => {
           const message = error instanceof Error ? error.message : String(error)
-          failureMessages.push(`${uri}: ${message}`)
-          log.warn(`broadcastTx attempt failed for ${uri}: ${message}`)
+          failureMessages.push(`${sanitizeUri(uri)}: ${message}`)
+          log.warn(
+            `broadcastTx attempt failed for ${sanitizeUri(uri)}: ${message}`
+          )
           failures++
           if (resolved) return
           if (failures === attempts) {
+            // Never the transaction object: a sweep carries the swept
+            // private keys in its otherParams.
             log.error(
-              `broadcastTx fail: ${JSON.stringify(
-                transaction
-              )}\n${failureMessages.join('\n')}`
+              `broadcastTx fail: ${transaction.txid} ${
+                transaction.signedTx
+              }\n${failureMessages.join('\n')}`
             )
             reject(
               error instanceof Error
@@ -787,7 +845,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
           withTimeout(
             attempt.run(),
             broadcastTimeoutMs,
-            `Timeout for broadcast to ${attempt.uri}`
+            `Timeout for broadcast to ${sanitizeUri(attempt.uri)}`
           )
             .then(txid => {
               onSuccess(attempt.uri, txid)
@@ -910,7 +968,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       for (const [uri, { blockbook }] of Object.entries(serverStatesCache)) {
         removeItem(serverStatesCache, uri)
         blockbook.disconnect().catch((error: unknown) => {
-          log.error(`${uri} disconnect failed:`, error)
+          log.error(`${sanitizeUri(uri)} disconnect failed:`, error)
         })
       }
     },
@@ -920,9 +978,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       addresses: string[],
       deferredAddressSub?: Deferred<unknown>
     ): void {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       const { blockbook } = serverState
 
@@ -948,9 +1004,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     },
 
     watchBlocks(serverUri: string): void {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       const { blockbook } = serverState
 
@@ -976,9 +1030,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       address: string,
       params: { lastQueriedBlockHeight: number; page: number }
     ) {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       return yield* withServerScoring(
         serverUri,
@@ -993,9 +1045,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     },
 
     transactionQueryTask: function* (serverUri: string, txId: string) {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       return yield* withServerScoring(
         serverUri,
@@ -1006,9 +1056,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
     },
 
     transactionSpecialQueryTask: function* (serverUri: string, txId: string) {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       return yield* withServerScoring(
         serverUri,
@@ -1018,9 +1066,7 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       )
     },
     utxoListQueryTask: function* (serverUri: string, address: string) {
-      const serverState = serverStatesCache[serverUri]
-      if (serverState == null)
-        throw new Error(`No blockbook connection with ${serverUri}`)
+      const serverState = requireServerState(serverUri)
 
       return yield* withServerScoring(
         serverUri,

@@ -2,6 +2,7 @@ import { Disklet } from 'disklet'
 import { EdgeIo, EdgeLog } from 'edge-core-js/types'
 import { makeMemlet } from 'memlet'
 
+import { sanitizeUri } from '../../util/sanitizeUri'
 import AwaitLock from '../utxobased/engine/await-lock'
 import { ServerHealth } from '../utxobased/engine/ServerStates'
 import { UtxoUserSettings } from '../utxobased/engine/types'
@@ -112,30 +113,17 @@ export interface PluginState {
 export function makePluginState(settings: PluginStateSettings): PluginState {
   const { defaultSettings, log, pluginDisklet, pluginId } = settings
 
-  const sanitizeServerUri = (uri: string): string => {
-    // `dumpData()` is often copied into support logs.
-    // Strip anything that might accidentally contain credentials/tokens.
-    // Keep scheme/host/path, but drop username/password + query/hash.
-    // Avoid using the global `URL` class since it is not guaranteed to exist
-    // in all runtime environments.
-    const noQueryHash = uri.split(/[?#]/)[0]
-    return noQueryHash.replace(
-      /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@/]*@)(.*)$/,
-      '$1$3'
-    )
-  }
-
   const sanitizeServerList = (serverList: ServerList): JsonObject => {
     const out: JsonObject = {}
 
     for (const [serverUri, serverInfo] of Object.entries(serverList)) {
-      const sanitizedUri = sanitizeServerUri(serverUri)
+      const sanitizedUri = sanitizeUri(serverUri)
       const sanitizedInfo: ServerInfo = {
         ...serverInfo,
-        serverUrl: sanitizeServerUri(serverInfo.serverUrl)
+        serverUrl: sanitizeUri(serverInfo.serverUrl)
       }
 
-      // In case sanitization causes collisions (ex: query string removed),
+      // In case sanitization causes collisions (ex: path removed),
       // preserve all entries by suffixing the key.
       if (out[sanitizedUri] == null) {
         out[sanitizedUri] = sanitizedInfo
@@ -221,7 +209,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     }
 
     const servers = Object.keys(instance.infoPayload.blockbookServers)
-    log.warn(`info server list`, servers)
+    log(`info server list`, servers.map(sanitizeUri))
 
     return servers
   }
@@ -277,17 +265,15 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
       const selectedServerList = getSelectedServerList()
       const infoServers = Object.keys(
         instance.infoPayload?.blockbookServers ?? {}
-      ).map(sanitizeServerUri)
+      ).map(sanitizeUri)
 
       return {
         'pluginState.servers_': sanitizeServerList(selectedServerList),
         quarantinedServers: Array.from(quarantineExpiry.keys())
           .filter(isServerQuarantined)
-          .map(sanitizeServerUri),
+          .map(sanitizeUri),
         infoServers,
-        customServers: Object.keys(serverCache.customServers).map(
-          sanitizeServerUri
-        ),
+        customServers: Object.keys(serverCache.customServers).map(sanitizeUri),
         enableCustomServers: serverCache.enableCustomServers
       }
     },
@@ -316,7 +302,9 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     quarantineServer(uri: string, durationMs = SERVER_QUARANTINE_MS): void {
-      log.warn(`${pluginId} - quarantining ${uri} for ${durationMs}ms`)
+      log.warn(
+        `${pluginId} - quarantining ${sanitizeUri(uri)} for ${durationMs}ms`
+      )
       quarantineExpiry.set(uri, Date.now() + durationMs)
     },
 

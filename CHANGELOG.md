@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: Server sockets staying open after a logout or a server settings change.
+- security: Keep swept private keys and server API keys out of the logs.
 
 ## 3.18.1 (2026-12-26)
 

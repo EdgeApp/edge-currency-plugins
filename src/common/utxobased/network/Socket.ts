@@ -12,6 +12,7 @@ import {
 import { EdgeLog } from 'edge-core-js/types'
 import urlParse from 'url-parse'
 
+import { sanitizeUri } from '../../../util/sanitizeUri'
 import { replaceKeyParams } from '../../../util/uriKeyParams'
 import { removeItem } from '../../plugin/utils'
 import { UtxoInitOptions } from '../engine/types'
@@ -131,7 +132,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
     queueSize = 50,
     walletId
   } = config
-  log('makeSocket connects to', uri)
+  const logUri = sanitizeUri(uri)
+  log('makeSocket connects to', logUri)
   const version = ''
   const socketQueueId = walletId + '==' + uri
   const subscriptions: Subscriptions<any> = {}
@@ -167,11 +169,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   const onSocketClose = (code: number): void => {
     const errObj =
       trackedError == null
-        ? new Error('Socket closed without error')
+        ? new Error(`Socket closed without error (code ${code})`)
         : trackedError instanceof Error
         ? trackedError
         : new Error(String(trackedError))
-    log.warn(`onSocketClose with server ${uri}: ${code} ${errObj.message}`)
     clearTimeout(timer)
     connected = false
     socket = null
@@ -191,7 +192,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onSocketConnect = (): void => {
-    log(`onSocketConnect with server ${uri}`)
+    log(`onSocketConnect with server ${logUri}`)
     if (cancelConnect) {
       if (socket != null) socket.disconnect()
       return
@@ -212,19 +213,17 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const wakeUp = (): void => {
-    log(`wakeUp socket with server ${uri}`)
     pushUpdate({
       id: socketQueueId,
       updateFunc: () => {
-        doWakeUp().catch(err => {
-          throw new Error(`wake up error from: ${err.message}`)
+        doWakeUp().catch((error: unknown) => {
+          log.error(`${logUri} wake up failed:`, error)
         })
       }
     })
   }
 
   const doWakeUp = async (): Promise<void> => {
-    log(`doWakeUp socket with server ${uri}`)
     lastWakeUp = Date.now()
     if (connected && version != null) {
       while (Object.keys(pendingRequests).length < queueSize) {
@@ -290,10 +289,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onTimer = (): void => {
-    log(`socket timer with server ${uri} expired, check if healthCheck needed`)
     const now = Date.now() - TIMER_SLACK
     if (lastKeepAlive + keepAliveMs < now) {
-      log(`submitting healthCheck to server ${uri}`)
       lastKeepAlive = now
       config
         .healthCheck()
@@ -317,7 +314,6 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const setupTimer = (): void => {
-    log(`setupTimer with server ${uri}`)
     let nextWakeUp = lastWakeUp + wakeUpMs
     for (const request of Object.values(pendingRequests)) {
       const to = request.startTime + timeout
@@ -348,17 +344,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
             if (!subscription.subscribed) {
               subscription.deferred.reject()
             }
-            try {
-              subscription.cb(subscription.cleaner(responseMessage.data))
-            } catch (error) {
-              console.log({
-                uri,
-                error,
-                response: responseMessage,
-                subscription
-              })
-              throw error
-            }
+            subscription.cb(subscription.cleaner(responseMessage.data))
             continue
           }
 
@@ -384,7 +370,6 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
                 request.generator.next(nextValue)
               )
             } catch (error) {
-              console.log({ uri, error, response: responseMessage, request })
               submitNextTask(request.generator, request.generator.throw(error))
             }
             continue
@@ -469,7 +454,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
         const pendingSocket = socket
         connectTimer = setTimeout(() => {
           isAbandoned = true
-          trackedError = new Error(`Timeout connecting to ${uri}`)
+          trackedError = new Error(`Timeout connecting to ${logUri}`)
           pendingSocket.disconnect()
           onSocketClose(CONNECT_TIMEOUT_CODE)
         }, timeout)

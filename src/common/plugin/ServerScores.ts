@@ -3,6 +3,7 @@
 import { asBoolean, asMaybe, asNumber, asObject, asString } from 'cleaners'
 import { EdgeLog } from 'edge-core-js/types'
 
+import { sanitizeUri } from '../../util/sanitizeUri'
 import { getUriKeyParams } from '../../util/uriKeyParams'
 
 export type ServerInfo = ReturnType<typeof asServerInfo>
@@ -136,7 +137,7 @@ export class ServerScores {
       const score = s.serverScore.toString()
       const response = s.responseTime.toString()
       const numResponse = s.numResponseTimes.toString()
-      const url = s.serverUrl
+      const url = sanitizeUri(s.serverUrl)
       this.log(`ServerInfo ${score} ${response}ms ${numResponse} ${url}`)
     }
     this.log('**************************')
@@ -148,7 +149,10 @@ export class ServerScores {
     responseTimeMilliseconds: number,
     changeScore = 1
   ): void {
-    const serverInfo: ServerInfo = servers[serverUrl]
+    // A settings change or refresh can drop a server from the list while its
+    // connection is still open:
+    const serverInfo: ServerInfo | undefined = servers[serverUrl]
+    if (serverInfo == null) return
 
     serverInfo.serverScore += changeScore
     if (serverInfo.serverScore > MAX_SCORE) {
@@ -160,9 +164,6 @@ export class ServerScores {
       this.setResponseTime(servers, serverUrl, responseTimeMilliseconds)
     }
 
-    this.log(
-      `${serverUrl}: score UP to ${serverInfo.serverScore} ${responseTimeMilliseconds}ms`
-    )
     this.onDirtyServer(serverUrl)
   }
 
@@ -171,14 +172,16 @@ export class ServerScores {
     serverUrl: string,
     changeScore = 10
   ): void {
+    const serverInfo: ServerInfo | undefined = servers[serverUrl]
+    if (serverInfo == null) return
+
     const currentTime = Date.now()
     if (currentTime - this.lastScoreUpTime > 60000) {
       // It has been over 1 minute since we got an up-vote for any server.
       // Assume the network is down and don't penalize anyone for now
-      this.log(`${serverUrl}: score DOWN cancelled`)
+      this.log(`${sanitizeUri(serverUrl)}: score DOWN cancelled`)
       return
     }
-    const serverInfo: ServerInfo = servers[serverUrl]
     serverInfo.serverScore -= changeScore
     if (serverInfo.serverScore < MIN_SCORE) {
       serverInfo.serverScore = MIN_SCORE
@@ -188,7 +191,9 @@ export class ServerScores {
       this.setResponseTime(servers, serverUrl, 9999)
     }
 
-    this.log(`${serverUrl}: score DOWN to ${serverInfo.serverScore}`)
+    this.log(
+      `${sanitizeUri(serverUrl)}: score DOWN to ${serverInfo.serverScore}`
+    )
     this.onDirtyServer(serverUrl)
   }
 

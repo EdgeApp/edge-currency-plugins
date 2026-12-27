@@ -1,12 +1,14 @@
 import { expect } from 'chai'
 import { AddressInfo, createServer, Server, Socket as TcpSocket } from 'net'
+import WS from 'ws'
 
 import { makeSocket } from '../../../../src/common/utxobased/network/Socket'
 import {
   SocketEmitter,
   SocketEvent
 } from '../../../../src/common/utxobased/network/SocketEmitter'
-import { makeFakeLog } from '../../../utils'
+import { delay } from '../../../../src/util/delay'
+import { makeCaptureLog, makeFakeLog } from '../../../utils'
 
 describe('Socket connect timeout', function () {
   let server: Server
@@ -31,7 +33,7 @@ describe('Socket connect timeout', function () {
 
   it('gives up on a server that never finishes the handshake', async () => {
     const { port } = server.address() as AddressInfo
-    const log = makeFakeLog()
+    const { log, lines } = makeCaptureLog()
     const emitter = new SocketEmitter()
     const closes: Array<Error | undefined> = []
     const closed = new Promise<void>(resolve => {
@@ -57,11 +59,47 @@ describe('Socket connect timeout', function () {
       expect.fail(String(error))
     })
     await closed
-    await new Promise(resolve => setTimeout(resolve, 200))
+    await delay(200)
 
     expect(closes).to.have.lengthOf(1)
     expect(String(closes[0])).to.include('Timeout connecting to')
     expect(socket.isConnected()).to.equal(false)
     expect(clients.every(client => client.destroyed)).to.equal(true)
+    expect(lines.join('\n')).to.not.include('fake-server-key')
+  })
+
+  it('leaves a socket that opened in time connected', async () => {
+    const openServer = new WS.Server({ port: 0 })
+    await new Promise<void>(resolve =>
+      openServer.once('listening', () => resolve())
+    )
+    const { port } = openServer.address() as AddressInfo
+    const emitter = new SocketEmitter()
+    let closes = 0
+    emitter.on(SocketEvent.CONNECTION_CLOSE, () => {
+      closes++
+    })
+    const socket = makeSocket(`ws://localhost:${port}`, {
+      emitter,
+      healthCheck: async () => {},
+      initOptions: {},
+      log: makeFakeLog(),
+      taskGeneratorFn: async function* () {
+        return false
+      },
+      timeout: 0.1,
+      walletId: 'fake-wallet-id'
+    })
+
+    try {
+      await socket.connect()
+      await delay(300)
+
+      expect(socket.isConnected()).to.equal(true)
+      expect(closes).to.equal(0)
+    } finally {
+      socket.disconnect()
+      await new Promise<void>(resolve => openServer.close(() => resolve()))
+    }
   })
 })

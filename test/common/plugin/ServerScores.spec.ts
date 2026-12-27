@@ -4,7 +4,7 @@ import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
 import { ServerScores } from '../../../src/common/plugin/ServerScores'
-import { makeFakeLog } from '../../utils'
+import { makeCaptureLog, makeFakeLog } from '../../utils'
 
 describe(`ServerScores`, function () {
   const testLog = makeFakeLog()
@@ -241,5 +241,47 @@ describe(`ServerScores`, function () {
       'server5'
     ]
     assert.equal(JSON.stringify(result), JSON.stringify(expected))
+  })
+
+  it('ignores a server that left the list', function () {
+    const dirty: string[] = []
+    const scores = new ServerScores({
+      log: testLog,
+      onDirtyServer: url => {
+        dirty.push(url)
+      }
+    })
+
+    scores.serverScoreUp({}, 'wss://gone.test', 10)
+    scores.serverScoreDown({}, 'wss://gone.test')
+
+    assert.deepEqual(dirty, [])
+  })
+
+  it('keeps the key in a server path out of the log', function () {
+    const { log, lines } = makeCaptureLog()
+    const scores = new ServerScores({ log, onDirtyServer: callback })
+    const serverUrl = 'wss://a.test/fake-server-key'
+    const servers = {
+      [serverUrl]: {
+        serverUrl,
+        serverScore: 0,
+        responseTime: 10,
+        numResponseTimes: 1
+      }
+    }
+
+    // With no up-vote for a minute, the network counts as down:
+    scores.lastScoreUpTime = 0
+    scores.serverScoreDown(servers, serverUrl)
+    scores.serverScoreUp(servers, serverUrl, 10)
+    scores.serverScoreDown(servers, serverUrl)
+    scores.printServers(servers)
+
+    const text = lines.join('\n')
+    assert.include(text, 'score DOWN cancelled')
+    assert.include(text, 'score DOWN to')
+    assert.include(text, 'ServerInfo')
+    assert.notInclude(text, 'fake-server-key')
   })
 })

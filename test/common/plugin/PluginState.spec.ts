@@ -261,4 +261,15 @@ describe('PluginState.updateServers', function () {
     }
     for (const save of saves) expect(save).to.include('wss://d.test')
   })
+
+  it('leaves the key in a custom server path out of dumpData', async () => {
+    await pluginState.updateServers({
+      blockbookServers: ['wss://d.test/fake-server-key'],
+      enableCustomServers: true
+    })
+
+    const dump = JSON.stringify(pluginState.dumpData())
+    expect(dump).to.include('wss://d.test/...')
+    expect(dump).to.not.include('fake-server-key')
+  })
 })

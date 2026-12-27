@@ -24,13 +24,14 @@ import {
   ServerStates
 } from '../../../../src/common/utxobased/engine/ServerStates'
 import { SafeWalletInfo } from '../../../../src/common/utxobased/keymanager/cleaners'
+import { delay } from '../../../../src/util/delay'
 import { makeCaptureLog, makeFakeLog, makeFakePluginInfo } from '../../../utils'
 
 const TXID = 'deadbeef'
 const WS_PORT = 8556
 const WS_URI = `ws://localhost:${WS_PORT}`
 
-type HttpBehavior = 'ok' | 'fail' | 'hang'
+type HttpBehavior = 'ok' | 'fail' | 'hang' | 'dust'
 
 interface FakeHttp {
   calls: string[]
@@ -66,10 +67,12 @@ const makeFakeHttp = (behaviors: { [uri: string]: HttpBehavior }): FakeHttp => {
           json: async () => ({ result: TXID })
         } as unknown) as EdgeFetchResponse
       }
+      const body =
+        behavior === 'dust' ? '{"error":"-26: dust"}' : 'fake server page'
       return ({
         ok: false,
-        status: 500,
-        json: async () => ({})
+        status: behavior === 'dust' ? 400 : 500,
+        text: async () => body
       } as unknown) as EdgeFetchResponse
     }
   }
@@ -113,6 +116,7 @@ const makeTestServerStates = (
   httpUris: string[],
   options: {
     serverConfigs?: ServerConfig[]
+    engineEmitter?: EngineEmitter
     nowNodesApiKey?: string | null
     broadcastTimeoutMs?: number
     log?: EdgeLog
@@ -124,7 +128,7 @@ const makeTestServerStates = (
     options.serverConfigs ??
     (httpUris.length > 0 ? [{ type: 'blockbook-nownode', uris: httpUris }] : [])
   const serverStates = makeServerStates({
-    engineEmitter: new EngineEmitter(),
+    engineEmitter: options.engineEmitter ?? new EngineEmitter(),
     initOptions: nowNodesApiKey == null ? {} : { nowNodesApiKey },
     io: { ...makeFakeIo(), fetchCors: http.fetchCors },
     log: options.log ?? makeFakeLog(),
@@ -137,6 +141,7 @@ const makeTestServerStates = (
   serverStates.setPickNextTaskCB(async function* () {
     return false
   })
+  serverStates.start()
   return serverStates
 }
 
@@ -209,8 +214,53 @@ describe('ServerStates.broadcastTx', function () {
     }
 
     expect(error).to.be.instanceOf(Error)
-    expect((error as Error).message).to.include('HTTP 500')
+    expect((error as Error).message).to.include('HTTP 500 fake server page')
     expect(http.calls).to.have.lengthOf(2)
+  })
+
+  it('reports a refusal over HTTP the way a socket does', async () => {
+    const http = makeFakeHttp({ 'https://http-a.test': 'dust' })
+    const serverStates = makeTestServerStates(http, ['https://http-a.test'])
+
+    let error: unknown
+    try {
+      await serverStates.broadcastTx(transaction)
+    } catch (e) {
+      error = e
+    }
+
+    // The engine matches this text to raise a DustSpendError:
+    expect(String(error)).to.include('Error: Blockbook Error: -26: dust')
+  })
+
+  it('keeps private keys and server keys out of the log when it fails', async () => {
+    const { log, lines } = makeCaptureLog()
+    const uri = 'https://http-a.test/fake-server-key'
+    const serverStates = makeTestServerStates(
+      makeFakeHttp({ [uri]: 'fail' }),
+      [uri],
+      { log }
+    )
+    // The shape a sweep hands to broadcastTx:
+    const sweep: EdgeTransaction = {
+      ...transaction,
+      otherParams: { edgeSpendInfo: { privateKeys: ['fake-wif-key'] } }
+    }
+
+    let error: unknown
+    try {
+      await serverStates.broadcastTx(sweep)
+    } catch (e) {
+      error = e
+    }
+
+    expect(String(error)).to.include('HTTP 500')
+    expect(String(error)).to.not.include('fake-server-key')
+    const output = lines.join('\n')
+    expect(output).to.include('https://http-a.test/...')
+    expect(output).to.include(`broadcastTx fail: ${TXID}`)
+    expect(output).to.not.include('fake-wif-key')
+    expect(output).to.not.include('fake-server-key')
   })
 
   it('does not contact NOWNodes when Edge servers carry the broadcast', async () => {
@@ -713,6 +763,7 @@ describe('ServerStates health probe', function () {
     states.setPickNextTaskCB(async function* () {
       return false
     })
+    states.start()
     states.setServerList(serverList)
     states.refillServers()
     return states
@@ -784,6 +835,20 @@ describe('ServerStates health probe', function () {
     expect(serverStates.getServerState(WS_URI)?.blockbook.isConnected).to.equal(
       true
     )
+  })
+
+  it('logs what a server that refuses its probe says', async () => {
+    const { log, lines } = makeCaptureLog()
+    serverStates = makeTestServerStates(
+      makeFakeHttp({ [HTTP_TWIN]: 'fail' }),
+      [],
+      { log, serverConfigs: [{ type: 'blockbook', uris: [HTTP_TWIN] }] }
+    )
+    serverStates.setServerList([WS_URI])
+    serverStates.refillServers()
+
+    await waitFor(() => lines.join('\n').includes('HTTP 500'))
+    expect(lines.join('\n')).to.include('HTTP 500 fake server page')
   })
 
   it('treats an unparseable probe body as unknown', async () => {
@@ -1079,6 +1144,7 @@ describe('ServerStates health probe over time', function () {
     states.setPickNextTaskCB(async function* () {
       return false
     })
+    states.start()
     states.setServerList([A_URI, B_URI])
     states.refillServers()
     return states
@@ -1317,6 +1383,51 @@ describe('ServerStates.stop', function () {
     expect(failures).to.have.lengthOf(1)
   })
 
+  it('gives the slot of a server it has no key for to another', async () => {
+    resetFakePluginState()
+    const { log, lines } = makeCaptureLog()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [], {
+      log,
+      nowNodesApiKey: null
+    })
+    const keyedUri = 'wss://btcbook.nownodes.io/wss/%{nowNodesApiKey}'
+    serverStates.setServerList([keyedUri])
+    serverStates.refillServers()
+    try {
+      await waitFor(() => serverStates.getServerState(keyedUri) == null)
+      expect(quarantined).to.deep.equal([keyedUri])
+      expect(scoredDown).to.deep.equal([keyedUri])
+      await delay(0)
+      expect(lines.join('\n')).to.include('Missing key')
+    } finally {
+      serverStates.stop()
+    }
+  })
+
+  it('leaves no timer behind for a server it has no key for', async () => {
+    resetFakePluginState()
+    const countTimers = (): number =>
+      // The Node types here predate this function:
+      ((process as unknown) as { getActiveResourcesInfo: () => string[] })
+        .getActiveResourcesInfo()
+        .filter(resource => resource === 'Timeout').length
+    // Mocha starts its own timer once the test first waits:
+    await delay(0)
+    const before = countTimers()
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [], {
+      nowNodesApiKey: null
+    })
+    serverStates.setServerList([
+      'wss://btcbook.nownodes.io/wss/%{nowNodesApiKey}'
+    ])
+    serverStates.refillServers()
+    await waitFor(() => quarantined.length === 1)
+    serverStates.stop()
+    await delay(0)
+
+    expect(countTimers()).to.equal(before)
+  })
+
   it('opens connections again once started after a stop', async () => {
     resetFakePluginState()
     const serverStates = makeTestServerStates(makeFakeHttp({}), [])
@@ -1400,5 +1511,64 @@ describe('ServerStates restart', function () {
     serverStates.stop()
     await new Promise(resolve => setTimeout(resolve, 200))
     expect(websocketServer.clients.size).to.equal(0)
+  })
+
+  it('ignores what a server answers after a stop', async () => {
+    resetFakePluginState()
+    const engineEmitter = new EngineEmitter()
+    let heights = 0
+    engineEmitter.on(EngineEvent.BLOCK_HEIGHT_CHANGED, () => {
+      heights++
+    })
+    let answerInfo: (() => void) | undefined
+    websocketServer.on('connection', (ws: WebSocket) => {
+      ws.onmessage = event => {
+        const { id, method } = JSON.parse(event.data)
+        if (method !== 'getInfo') return
+        answerInfo = () => {
+          ws.send(
+            JSON.stringify({
+              id,
+              data: {
+                name: 'Bitcoin',
+                shortcut: 'BTC',
+                decimals: 8,
+                version: '0.0.0',
+                bestHeight: 1,
+                bestHash: '00',
+                block0Hash: '00',
+                testnet: false
+              }
+            })
+          )
+        }
+      }
+    })
+    const serverStates = makeTestServerStates(makeFakeHttp({}), [], {
+      engineEmitter
+    })
+    let picks = 0
+    serverStates.setPickNextTaskCB(async function* () {
+      picks++
+      return false
+    })
+    serverStates.setServerList([RESTART_URI])
+    serverStates.refillServers()
+    await waitFor(() => answerInfo != null)
+    const blockbook = serverStates.getServerState(RESTART_URI)?.blockbook
+    if (blockbook == null) throw new Error('No connection')
+
+    // Hold the disconnect back, so the answer still reaches the client:
+    const { disconnect } = blockbook
+    blockbook.disconnect = async () => {}
+    serverStates.stop()
+    const picksAtStop = picks
+    answerInfo?.()
+    await delay(300)
+    await disconnect()
+
+    expect(heights).to.equal(0)
+    // The old connection still wakes up, but picks no more engine tasks:
+    expect(picks).to.equal(picksAtStop)
   })
 })
