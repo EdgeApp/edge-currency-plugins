@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 3.18.1 (2026-12-26)
+
+- added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.
