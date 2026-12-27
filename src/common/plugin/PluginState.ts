@@ -2,6 +2,7 @@ import { Disklet } from 'disklet'
 import { EdgeIo, EdgeLog } from 'edge-core-js/types'
 import { makeMemlet } from 'memlet'
 
+import AwaitLock from '../utxobased/engine/await-lock'
 import { ServerHealth } from '../utxobased/engine/ServerStates'
 import { UtxoUserSettings } from '../utxobased/engine/types'
 import { UtxoEngineProcessor } from '../utxobased/engine/UtxoEngineProcessor'
@@ -225,6 +226,35 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     return servers
   }
 
+  // Engines a settings change stopped and could not start again. The next
+  // change starts them, even one that asks for the settings already in force:
+  const offlineEngines = new Set<UtxoEngineProcessor>()
+
+  const startEngines = async (
+    enginesToStart: UtxoEngineProcessor[]
+  ): Promise<void> => {
+    const failures: unknown[] = []
+    for (const engine of enginesToStart) {
+      // A logout while this waits removes its engine. Starting that engine
+      // again would open connections nothing will stop:
+      if (!engines.includes(engine)) continue
+      try {
+        await engine.start()
+        offlineEngines.delete(engine)
+      } catch (error: unknown) {
+        // The other wallets still need their connections back:
+        log.error(`${pluginId} - engine restart failed:`, error)
+        if (engines.includes(engine)) offlineEngines.add(engine)
+        failures.push(error)
+      }
+    }
+    // The caller must not take the change for a success:
+    if (failures.length > 0) throw failures[0]
+  }
+
+  // Held while a server settings change is applied:
+  const updateLock = new AwaitLock()
+
   const instance: PluginState = {
     infoPayload: settings.infoPayload,
 
@@ -232,7 +262,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
      * Begins notifying the engine of state changes. Used at connection time.
      */
     addEngine(engineProcessor: UtxoEngineProcessor): void {
-      engines.push(engineProcessor)
+      if (!engines.includes(engineProcessor)) engines.push(engineProcessor)
     },
 
     /**
@@ -240,6 +270,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
      */
     removeEngine(engineProcessor: UtxoEngineProcessor): void {
       engines = engines.filter(engine => engine !== engineProcessor)
+      offlineEngines.delete(engineProcessor)
     },
 
     dumpData(): JsonObject {
@@ -356,67 +387,74 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     async updateServers(newSettings: UtxoUserSettings): Promise<void> {
-      const isServerListMatching = (): boolean => {
-        const currentCustomServers = Object.keys(serverCache.customServers)
-        const newServers = new Set(newSettings.blockbookServers)
-        const existingServers = new Set(currentCustomServers)
-        if (newServers.size !== existingServers.size) return false
-        for (const server of newSettings.blockbookServers) {
-          if (!existingServers.has(server)) return false
-        }
-        return true
-      }
-
-      // If no changes to the user settings, then exit early
-      if (
-        newSettings.enableCustomServers === serverCache.enableCustomServers &&
-        isServerListMatching()
-      ) {
-        return
-      }
-
-      // Force enableCustomServers to false server list is empty because
-      // an empty server list would cause the wallets to never sync, and
-      // this is unlikely the user's intention.
-      // This means policy change was decided later, which makes
-      // `enableCustomServers` functionally only useful for disabling custom
-      // servers entirely even when passing a list of servers (which could have
-      // been done by passing an empty list to begin with).
-      // In other words, this field is more of an internal field to track whether
-      // to treat the list a static or not (whether to fetch serve lists outside
-      // of the list provided by the user or not).
-      const enableCustomServers =
-        newSettings.enableCustomServers &&
-        newSettings.blockbookServers.length !== 0
-
-      // Stop all engines and clear the server list:
-      const enginesToBeStarted = []
-      const disconnects = []
-      for (const engine of engines) {
-        enginesToBeStarted.push(engine)
-        engine.setServerList([])
-        disconnects.push(engine.stop())
-      }
-      await Promise.all(disconnects)
-      serverScores.clearServerScoreTimes()
-
-      // We must always clear custom servers in order to enforce a policy of
-      // only using the exact customServers provided.
-      serverCache = {
-        ...serverCache,
-        enableCustomServers,
-        customServers: {}
-      }
-      serverCacheDirty = true
-      await saveServerCache()
-      await instance.refreshServers(newSettings.blockbookServers)
-      for (const engine of enginesToBeStarted) {
-        // A logout during the waits above removes its engine. Starting that
-        // engine again would open connections nothing will stop:
-        if (!engines.includes(engine)) continue
-        await engine.start()
+      // One change at a time. Two at once would stop engines the other is
+      // starting, and compare against settings the other is replacing:
+      await updateLock.acquireAsync()
+      try {
+        await applyServerSettings(newSettings)
+      } finally {
+        updateLock.release()
       }
     }
+  }
+
+  const applyServerSettings = async (
+    newSettings: UtxoUserSettings
+  ): Promise<void> => {
+    // Force enableCustomServers to false server list is empty because
+    // an empty server list would cause the wallets to never sync, and
+    // this is unlikely the user's intention.
+    // This means policy change was decided later, which makes
+    // `enableCustomServers` functionally only useful for disabling custom
+    // servers entirely even when passing a list of servers (which could have
+    // been done by passing an empty list to begin with).
+    // In other words, this field is more of an internal field to track whether
+    // to treat the list a static or not (whether to fetch serve lists outside
+    // of the list provided by the user or not).
+    const enableCustomServers =
+      newSettings.enableCustomServers &&
+      newSettings.blockbookServers.length !== 0
+
+    // A list that is switched off is never stored, so it is no change either:
+    const newServers = new Set(
+      enableCustomServers ? newSettings.blockbookServers : []
+    )
+    const existingServers = Object.keys(serverCache.customServers)
+    const isServerListMatching =
+      newServers.size === existingServers.length &&
+      existingServers.every(server => newServers.has(server))
+
+    // If no changes to the user settings, then exit early
+    if (
+      enableCustomServers === serverCache.enableCustomServers &&
+      isServerListMatching
+    ) {
+      await startEngines([...offlineEngines])
+      return
+    }
+
+    // Stop all engines and clear the server list:
+    const enginesToBeStarted = []
+    const disconnects = []
+    for (const engine of engines) {
+      enginesToBeStarted.push(engine)
+      engine.setServerList([])
+      disconnects.push(engine.stop())
+    }
+    await Promise.all(disconnects)
+    serverScores.clearServerScoreTimes()
+
+    // We must always clear custom servers in order to enforce a policy of
+    // only using the exact customServers provided. The refresh below fills
+    // in the new list before it saves, so the disk never holds an empty one:
+    serverCache = {
+      ...serverCache,
+      enableCustomServers,
+      customServers: {}
+    }
+    serverCacheDirty = true
+    await instance.refreshServers(newSettings.blockbookServers)
+    await startEngines(enginesToBeStarted)
   }
 
   return instance
