@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: `feeRateUsed` also reports the rate as `satPerByte`, the key that `customNetworkFee` reads.
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.
