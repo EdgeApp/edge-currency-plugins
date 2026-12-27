@@ -10,19 +10,34 @@ import {
 import { makeMemlet, Memlet } from 'memlet'
 
 import { removeUndefined } from '../../util/filterUndefined'
+import { readErrorText } from '../../util/readErrorText'
+import { withTimeout } from '../../util/withTimeout'
 import { FEES_PATH, INFO_SERVER_URI } from '../constants'
 import { asFeeInfo, FeeInfo, PluginInfo } from '../plugin/types'
 import { calcMinerFeePerByte } from './calcMinerFeePerByte'
 import { processMempoolSpaceFees } from './processMempoolSpaceFees'
+
+/**
+ * Upper bound on one fee request. The engine waits for the first round before
+ * it connects to its servers, so a stalled fee server must not hold it.
+ */
+const FEE_FETCH_TIMEOUT_MS = 10000
 
 interface MakeFeesConfig extends Common {
   disklet: Disklet
   pluginInfo: PluginInfo
 }
 
+interface FetchCommon extends Common {
+  /** Fee servers whose last request failed. Each logs its first failure. */
+  failingUris: Set<string>
+}
+
 interface Common {
   io: EdgeIo
   log: EdgeLog
+  /** Bound on each fee request. Exposed for tests. */
+  fetchTimeoutMs?: number
 }
 
 export interface Fees {
@@ -34,7 +49,9 @@ export interface Fees {
 }
 
 export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
-  const { disklet, pluginInfo, ...common } = config
+  const { disklet, pluginInfo, ...rest } = config
+  const common: FetchCommon = { ...rest, failingUris: new Set() }
+  const { log } = common
   const { currencyInfo, engineInfo } = pluginInfo
 
   const memlet = makeMemlet(disklet)
@@ -45,17 +62,18 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
   // The last time the fees were updated
   let timestamp = 0
   let vendorIntervalId: NodeJS.Timeout | undefined
-  // Moves on every start and stop, so a start that was still fetching when
-  // either happened leaves the interval alone:
+  // Moves on every start and stop, so a fetch that was still running when
+  // either happened leaves the fees, their cache and the interval alone:
   let generation = 0
 
-  const updateVendorFees = async (): Promise<void> => {
+  const updateVendorFees = async (isStale: () => boolean): Promise<void> => {
     if (Date.now() - timestamp <= engineInfo.feeUpdateInterval) return
 
     const vendorFees = await fetchFeesFromVendor({
       ...common,
       mempoolSpaceFeeInfoServer: engineInfo.mempoolSpaceFeeInfoServer
     })
+    if (isStale()) return
     const cleanedVendorFees = removeUndefined(vendorFees ?? {})
     Object.assign(feeInfo, cleanedVendorFees)
     timestamp = Date.now()
@@ -66,20 +84,22 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
   return {
     async start(): Promise<void> {
       const startGeneration = ++generation
+      const isStale = (): boolean => startGeneration !== generation
       const edgeFees = await fetchFees({
         ...common,
         uri: `${INFO_SERVER_URI}/v1/networkFees/${currencyInfo.pluginId}`,
         cleaner: asMaybe(asFeeInfo(feeInfo), null)
       })
+      if (isStale()) return
       Object.assign(feeInfo, edgeFees)
-      await updateVendorFees()
-      if (startGeneration !== generation) return
+      await updateVendorFees(isStale)
+      if (isStale()) return
       if (vendorIntervalId != null) clearInterval(vendorIntervalId)
-      vendorIntervalId = setInterval(
-        // eslint-disable-next-line @typescript-eslint/no-misused-promises
-        updateVendorFees,
-        engineInfo.feeUpdateInterval
-      )
+      vendorIntervalId = setInterval(() => {
+        updateVendorFees(isStale).catch((error: unknown) => {
+          log.warn('Fee update failed:', error)
+        })
+      }, engineInfo.feeUpdateInterval)
     },
 
     stop(): void {
@@ -144,26 +164,49 @@ const sumSpendTargets = (spendTargets: EdgeSpendTarget[]): string =>
     return bs.add(amount, nativeAmount)
   }, '0')
 
-interface FetchFeesArgs<T> extends Common {
+interface FetchFeesArgs<T> extends FetchCommon {
   uri: string
   cleaner: Cleaner<T>
 }
 const fetchFees = async <T>(args: FetchFeesArgs<T>): Promise<T | null> => {
-  const { uri, cleaner, io, log } = args
+  const {
+    uri,
+    cleaner,
+    failingUris,
+    fetchTimeoutMs = FEE_FETCH_TIMEOUT_MS,
+    io,
+    log
+  } = args
+
+  const fetchJson = async (): Promise<unknown> => {
+    const response = await io.fetch(uri)
+    if (!response.ok) {
+      const text = await readErrorText(response)
+      throw new Error(`HTTP ${response.status} ${text}`)
+    }
+    return await response.json()
+  }
 
   try {
-    const response = await io.fetch(uri)
-    if (!response.ok) throw new Error(`Error fetching fees from ${uri}`)
-
-    const fees = await response.json()
-    return cleaner(fees)
-  } catch (err) {
-    log(err.message)
+    // The bound covers the body too, which can stall after the headers:
+    const fees = await withTimeout(
+      fetchJson(),
+      fetchTimeoutMs,
+      'Timeout for fee request'
+    )
+    const out = cleaner(fees)
+    if (failingUris.delete(uri)) log(`Fee server ${uri} answers again`)
+    return out
+  } catch (error: unknown) {
+    if (!failingUris.has(uri)) {
+      failingUris.add(uri)
+      log.warn(`Error fetching fees from ${uri}:`, error)
+    }
     return null
   }
 }
 
-interface FetchFeesFromVendorArgs extends Common {
+interface FetchFeesFromVendorArgs extends FetchCommon {
   mempoolSpaceFeeInfoServer?: string
 }
 

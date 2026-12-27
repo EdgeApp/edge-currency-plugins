@@ -26,6 +26,10 @@ const TIMER_SLACK = 500
 const KEEP_ALIVE_MS = 50000 // interval at which we keep the connection alive
 const WAKE_UP_MS = 5000 // interval at which we wakeUp and potentially onQueueSpace
 
+// Stands in for the WebSocket close code when a connection never opened. This
+// is the code the WebSocket API reports for an abnormal closure:
+const CONNECT_TIMEOUT_CODE = 1006
+
 export type OnFailHandler = (error: Error) => void
 
 export interface WsTask<T> {
@@ -142,6 +146,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   const wakeUpMs = config.wakeUpMs ?? WAKE_UP_MS
   let trackedError: unknown
   let timer: NodeJS.Timeout
+  let connectTimer: NodeJS.Timeout | undefined
 
   const handleError = (e: unknown): void => {
     if (trackedError == null) trackedError = e
@@ -153,6 +158,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
 
   const disconnect = (): void => {
     clearTimeout(timer)
+    if (connectTimer != null) clearTimeout(connectTimer)
     connected = false
     if (socket != null) socket.disconnect()
     removeIdFromQueue(socketQueueId)
@@ -405,10 +411,16 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
 
     async connect() {
       socket?.disconnect()
+      if (connectTimer != null) clearTimeout(connectTimer)
 
       return await new Promise<void>(resolve => {
+        // Set once this attempt has timed out. Only some platforms deliver a
+        // close event for the socket it gives up on:
+        let isAbandoned = false
         const cbs: InnerSocketCallbacks = {
           onOpen: () => {
+            if (isAbandoned) return
+            if (connectTimer != null) clearTimeout(connectTimer)
             onSocketConnect()
             resolve()
           },
@@ -416,7 +428,11 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
           onError: err => {
             trackedError = err
           },
-          onClose: onSocketClose
+          onClose: code => {
+            if (isAbandoned) return
+            if (connectTimer != null) clearTimeout(connectTimer)
+            onSocketClose(code)
+          }
         }
 
         // Append "/websocket" if the uri has no explicit path:
@@ -448,6 +464,15 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
         } catch {
           socket = setupWS(fullUri, cbs)
         }
+
+        // A server can accept the connection and never answer the handshake:
+        const pendingSocket = socket
+        connectTimer = setTimeout(() => {
+          isAbandoned = true
+          trackedError = new Error(`Timeout connecting to ${uri}`)
+          pendingSocket.disconnect()
+          onSocketClose(CONNECT_TIMEOUT_CODE)
+        }, timeout)
       })
     },
 

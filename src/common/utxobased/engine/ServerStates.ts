@@ -2,6 +2,7 @@ import { asBoolean, asObject } from 'cleaners'
 import { EdgeIo, EdgeLog, EdgeTransaction } from 'edge-core-js/types'
 import { parse } from 'uri-js'
 
+import { withTimeout } from '../../../util/withTimeout'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import { PluginState } from '../../plugin/PluginState'
 import { PluginInfo } from '../../plugin/types'
@@ -172,24 +173,6 @@ const asBlockbookHealth = asObject({
     inSync: asBoolean
   })
 })
-
-const withTimeout = async <T>(
-  promise: Promise<T>,
-  ms: number,
-  message: string
-): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(message))
-    }, ms)
-  })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timer != null) clearTimeout(timer)
-  }
-}
 
 export function makeServerStates(config: ServerStateConfig): ServerStates {
   const {
