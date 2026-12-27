@@ -3,6 +3,7 @@ import * as bip39 from 'bip39'
 import { asMaybe, uncleaner } from 'cleaners'
 import {
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -23,6 +24,9 @@ import {
 } from '../utxobased/keymanager/cleaners'
 import { EncodeUriMetadata, ExtendedParseUri, PluginInfo } from './types'
 import { getFormatsForNetwork } from './utils'
+
+// The order for showing a wallet's xpubs:
+const newestFormats = ['bip84', 'bip49', 'bip44', 'bip32'] as const
 
 /**
  * The core currency plugin.
@@ -104,6 +108,60 @@ export function makeCurrencyTools(
       // unsafeWalletInfo which contains the private key.
       const safeWalletInfo = asCurrencySafeWalletInfo(unsafeWalletInfo)
       return safeWalletInfo.keys.publicKey
+    },
+
+    async getDisplayPrivateKey(
+      privateWalletInfo: EdgeWalletInfo
+    ): Promise<string> {
+      const { format, seed } = asCurrencyPrivateKey(privateWalletInfo.keys)
+      return format === 'bip32'
+        ? Buffer.from(seed, 'base64').toString('hex')
+        : seed
+    },
+
+    async getDisplayPrivateKeyParts(
+      privateWalletInfo: EdgeWalletInfo
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { coinType, format, seed } = asCurrencyPrivateKey(
+        privateWalletInfo.keys
+      )
+      // A phrase can be stored as bip32, so the format does not tell the two
+      // apart. This is the same test `seedOrMnemonicToXPriv` derives with:
+      const seedPart: EdgeDisplayKeyPart = seed.includes(' ')
+        ? { name: 'mnemonic', value: seed, secret: true }
+        : {
+            name: 'legacySeed',
+            value: Buffer.from(seed, 'base64').toString('hex'),
+            secret: true
+          }
+      return [
+        seedPart,
+        { name: 'format', value: format, secret: false },
+        { name: 'coinType', value: String(coinType), secret: false }
+      ]
+    },
+
+    async getDisplayPublicKey(
+      publicWalletInfo: EdgeWalletInfo
+    ): Promise<string> {
+      const { publicKeys } = asPublicKey(publicWalletInfo.keys)
+      return Object.values(publicKeys)
+        .filter(xpub => xpub != null)
+        .join('\n')
+    },
+
+    async getDisplayPublicKeyParts(
+      publicWalletInfo: EdgeWalletInfo
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { publicKeys } = asPublicKey(publicWalletInfo.keys)
+      const parts: EdgeDisplayKeyPart[] = []
+      for (const format of newestFormats) {
+        const xpub = publicKeys[format]
+        if (xpub == null) continue
+        // An xpub reveals the wallet's whole history:
+        parts.push({ name: `${format}Xpub`, value: xpub, secret: true })
+      }
+      return parts
     },
 
     async parseUri(uri: string): Promise<ExtendedParseUri> {

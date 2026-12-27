@@ -91,6 +91,8 @@ describe('engine.spec', function () {
       onNewTokens() {},
       onSeenTxCheckpoint() {},
       onStakingStatusChanged() {},
+      onSubscribeAddresses() {},
+      onSyncStatusChanged() {},
       onTokenBalanceChanged() {},
       onTransactions(transactionEvents) {
         fakeLogger.info('onTransactions:', transactionEvents)
@@ -113,7 +115,8 @@ describe('engine.spec', function () {
       walletLocalEncryptedDisklet: walletLocalDisklet,
       customTokens: {},
       enabledTokenIds: [],
-      userSettings: tests.ChangeSettings
+      userSettings: tests.ChangeSettings,
+      walletSettings: {}
     }
 
     describe(`Engine Creation Errors for Wallet type ${WALLET_TYPE}`, function () {
@@ -363,17 +366,23 @@ describe('engine.spec', function () {
     })
 
     describe(`Get Wallet Keys for Wallet type ${WALLET_TYPE}`, function () {
-      it('get private key', function (done) {
-        if (engine.getDisplayPrivateSeed != null) {
-          engine.getDisplayPrivateSeed(keys)
-        }
-        done()
+      it('get private key', async function () {
+        const tools = await plugin.makeCurrencyTools()
+        const text = await tools.getDisplayPrivateKey?.({
+          type: WALLET_TYPE,
+          keys,
+          id: '!'
+        })
+        assert.equal(text, keys[`${tests.pluginId}Key`])
       })
-      it('get public key', function (done) {
-        if (engine.getDisplayPublicSeed != null) {
-          engine.getDisplayPublicSeed()
-        }
-        done()
+      it('get public key', async function () {
+        const tools = await plugin.makeCurrencyTools()
+        const text = await tools.getDisplayPublicKey?.({
+          type: WALLET_TYPE,
+          keys: { publicKeys: keys.publicKeys },
+          id: '!'
+        })
+        assert.equal(text, Object.values(keys.publicKeys).join('\n'))
       })
     })
 
