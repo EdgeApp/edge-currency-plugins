@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: Saving the change and spent inputs of a sent transaction before the engine loads its addresses or after it stops mid-sync.
+- fixed: Wallet balance too high after a sent transaction is saved while the engine loads its addresses.
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.

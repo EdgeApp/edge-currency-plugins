@@ -23,6 +23,7 @@ import {
   ServerStates
 } from '../../../../src/common/utxobased/engine/ServerStates'
 import { SafeWalletInfo } from '../../../../src/common/utxobased/keymanager/cleaners'
+import { waitFor } from '../../../util/waitFor'
 import { makeFakeLog, makeFakePluginInfo } from '../../../utils'
 
 const TXID = 'deadbeef'
@@ -132,19 +133,6 @@ const makeTestServerStates = (
     return false
   })
   return serverStates
-}
-
-const waitFor = async (
-  predicate: () => boolean,
-  timeoutMs = 5000
-): Promise<void> => {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error('waitFor timed out')
-    }
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
 }
 
 describe('ServerStates.broadcastTx', function () {

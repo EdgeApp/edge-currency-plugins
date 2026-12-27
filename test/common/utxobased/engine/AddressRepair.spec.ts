@@ -2,13 +2,14 @@ import { expect } from 'chai'
 import { Disklet, makeMemoryDisklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   JsonObject
 } from 'edge-core-js/types'
 
 import edgeCorePlugins from '../../../../src/index'
-import { noOp, testLog } from '../../../util/testLog'
+import { delay } from '../../../../src/util/delay'
+import { fakeCallbacks } from '../../../util/fakeCallbacks'
+import { testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
 
 const WALLET_TYPE = 'wallet:litecoin'
@@ -20,25 +21,6 @@ const PATH_BUCKET = 'tables/scriptPubkeyByPath/bip49_0/0.json'
 
 // The DataLayer writes through a cache that flushes to disk on a timer:
 const FLUSH_WAIT_MS = 500
-
-const snooze = async (ms: number): Promise<void> =>
-  await new Promise(resolve => setTimeout(resolve, ms))
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 describe('UtxoEngineProcessor address repair', function () {
   this.timeout(20000)
@@ -77,7 +59,7 @@ describe('UtxoEngineProcessor address repair', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: '!' },
       {
-        callbacks,
+        callbacks: fakeCallbacks,
         log: testLog,
         walletLocalDisklet,
         walletLocalEncryptedDisklet: walletLocalDisklet,
@@ -90,7 +72,7 @@ describe('UtxoEngineProcessor address repair', function () {
   // Runs the same initialization the core triggers when it loads a wallet:
   const initialize = async (engine: EdgeCurrencyEngine): Promise<void> => {
     await engine.addGapLimitAddresses([])
-    await snooze(FLUSH_WAIT_MS)
+    await delay(FLUSH_WAIT_MS)
   }
 
   // Creates a wallet, lets it derive its first addresses, and returns its disk:

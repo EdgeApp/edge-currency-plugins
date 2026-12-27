@@ -5,7 +5,6 @@ import { Disklet, makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
 import {
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeLog,
   EdgeTransaction,
@@ -36,6 +35,8 @@ import {
   xprivToPrivateKey
 } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
+import { delay } from '../../../../src/util/delay'
+import { fakeCallbacks } from '../../../util/fakeCallbacks'
 import { noOp, testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
 
@@ -74,25 +75,6 @@ const CHANGE_PATH: AddressPath = {
 
 // The DataLayer writes through a cache that flushes to disk on a timer:
 const FLUSH_WAIT_MS = 500
-
-const snooze = async (ms: number): Promise<void> =>
-  await new Promise(resolve => setTimeout(resolve, ms))
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 /** The stored record a sync would build from a reported transaction */
 const recordFromHex = (
@@ -218,7 +200,7 @@ describe('own-spend guards in the engine', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: WALLET_ID },
       {
-        callbacks,
+        callbacks: fakeCallbacks,
         log,
         walletLocalDisklet,
         walletLocalEncryptedDisklet: walletLocalDisklet,
@@ -234,7 +216,7 @@ describe('own-spend guards in the engine', function () {
     const engine = await makeEngine(disklet)
     // The same initialization the core triggers when it loads a wallet:
     await engine.addGapLimitAddresses([])
-    await snooze(FLUSH_WAIT_MS)
+    await delay(FLUSH_WAIT_MS)
     return disklet
   }
 
@@ -388,7 +370,7 @@ describe('own-spend guards in the engine', function () {
         tx: record,
         scriptPubkeys: [receiveScript]
       })
-      await snooze(FLUSH_WAIT_MS)
+      await delay(FLUSH_WAIT_MS)
 
       const warnings: string[] = []
       const log: EdgeLog = Object.assign(noOp, {
