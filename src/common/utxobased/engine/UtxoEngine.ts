@@ -52,6 +52,7 @@ import {
   asMaybeInsufficientFundsErrorPlus
 } from '../keymanager/types'
 import { transactionSizeFromHex } from '../keymanager/utxopicker/utils'
+import { SWEEP_IDLE_TIMEOUT_MS } from './constants'
 import { createPayment, getPaymentDetails, sendPayment } from './paymentRequest'
 import {
   asUtxoSignMessageOtherParams,
@@ -68,7 +69,10 @@ import {
   pathToPurposeType,
   sumUtxos
 } from './utils'
-import { makeUtxoEngineProcessor } from './UtxoEngineProcessor'
+import {
+  makeUtxoEngineProcessor,
+  UtxoEngineProcessor
+} from './UtxoEngineProcessor'
 import { makeUtxoWalletTools } from './UtxoWalletTools'
 
 export async function makeUtxoEngine(
@@ -167,9 +171,25 @@ export async function makeUtxoEngine(
     walletInfo
   })
 
-  // Counts the kills. A start or resync that was still waiting when the engine
-  // was killed sees the count move and leaves the engine off:
+  // Counts the stops, by a kill or a resync. A start or resync that was still
+  // waiting when the engine stopped sees the count move and leaves it off:
+  let stopCount = 0
+
+  // Counts the kills alone, since a sweep outlives a resync:
   let killCount = 0
+
+  // Aborts for the private key sweeps still syncing their temporary wallets:
+  const activeSweeps = new Set<(error: unknown) => void>()
+
+  // Numbers the sweeps, so that each has its own wallet id:
+  let sweepCount = 0
+
+  const stopEngine = async (): Promise<void> => {
+    stopCount++
+    fees.stop()
+    pluginState.removeEngine(engineProcessor)
+    await engineProcessor.stop()
+  }
 
   const engine: EdgeCurrencyEngine = {
     async accelerate(edgeTx: EdgeTransaction): Promise<EdgeTransaction | null> {
@@ -445,7 +465,7 @@ export async function makeUtxoEngine(
     },
 
     async startEngine(): Promise<void> {
-      const startKillCount = killCount
+      const startStopCount = stopCount
       emitter.emit(
         EngineEvent.WALLET_BALANCE_CHANGED,
         currencyInfo.currencyCode,
@@ -457,15 +477,16 @@ export async function makeUtxoEngine(
       // A logout can kill the engine while the fees load. Starting the
       // processor after that would open server connections for an engine
       // nothing will stop again:
-      if (startKillCount !== killCount) return
+      if (startStopCount !== stopCount) return
       await engineProcessor.start()
     },
 
     async killEngine(): Promise<void> {
       killCount++
-      fees.stop()
-      pluginState.removeEngine(engineProcessor)
-      await engineProcessor.stop()
+      for (const abortSweep of activeSweeps) {
+        abortSweep(new Error('The wallet stopped before the sweep finished'))
+      }
+      await stopEngine()
     },
 
     getBalance(_opts: EdgeTokenIdOptions): string {
@@ -821,11 +842,11 @@ export async function makeUtxoEngine(
     },
 
     async resyncBlockchain(): Promise<void> {
-      // Stops the engine. The kill counts itself before its first wait, so any
-      // later change in the count is someone else's kill:
-      const killed = engine.killEngine()
-      const resyncKillCount = killCount
-      await killed
+      // The stop counts itself before its first wait, so any later change in
+      // the count is someone else's stop:
+      const stopped = stopEngine()
+      const resyncStopCount = stopCount
+      await stopped
 
       // Clear cache and state
       await dataLayer.clearAll()
@@ -837,7 +858,7 @@ export async function makeUtxoEngine(
       await pluginState.refreshServers()
 
       // Restart the engine, unless a logout killed it during the resync:
-      if (resyncKillCount !== killCount) return
+      if (resyncStopCount !== stopCount) return
       await engine.startEngine()
     },
 
@@ -1031,7 +1052,10 @@ export async function makeUtxoEngine(
       const allFormats = engineInfo.formats
 
       const tmpWalletInfo: SafeWalletInfo = {
-        id: walletInfo.id,
+        // The update queue holds one entry per wallet id, so sharing an id
+        // with the wallet or another sweep would let the processors cancel
+        // each other's server refills:
+        id: `${walletInfo.id}-sweep-${++sweepCount}`,
         type: walletInfo.type,
         keys: {
           privateKeyFormat: walletInfo.keys.privateKeyFormat,
@@ -1044,6 +1068,7 @@ export async function makeUtxoEngine(
 
       const privateKeys = spendInfo.privateKeys ?? []
       if (privateKeys.length < 1) throw new Error('No private keys given')
+      const sweepKillCount = killCount
 
       // Make temporary wallet disklet
       const tmpDisklet = makeMemoryDisklet()
@@ -1063,7 +1088,9 @@ export async function makeUtxoEngine(
 
       // Wait for the imported wallet to finish syncing then create an
       // EdgeTransaction using the imported wallet's balance.
+      let abortSweep = (_error: unknown): void => {}
       const sweepTxPromise = new Promise<EdgeTransaction>((resolve, reject) => {
+        abortSweep = reject
         // Max spend after imported wallet finishes sync
         tmpEmitter.on(EngineEvent.ADDRESSES_CHECKED, async (ratio: number) => {
           if (ratio === 1) {
@@ -1101,6 +1128,15 @@ export async function makeUtxoEngine(
         })
       })
 
+      // Without a server that answers, nothing would ever settle the sweep:
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      const resetIdleTimer = (): void => {
+        if (idleTimer != null) clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => {
+          abortSweep(new Error('No server answered the private key sweep'))
+        }, SWEEP_IDLE_TIMEOUT_MS)
+      }
+
       const tmpEngineProcessor = makeUtxoEngineProcessor({
         ...config,
         dataLayer: tmpDataLayer,
@@ -1118,14 +1154,57 @@ export async function makeUtxoEngine(
             gapLimit: 0
           }
         },
+        pluginState: {
+          ...pluginState,
+          // Every answered query scores its server up:
+          serverScoreUp(uri, score) {
+            if (activeSweeps.has(abortSweep)) resetIdleTimer()
+            pluginState.serverScoreUp(uri, score)
+          }
+        },
         seenTxCheckpoint: () => '0',
         walletTools: tmpWalletTools,
         walletInfo: tmpWalletInfo
       })
-      await tmpEngineProcessor.loadWifs(privateKeys)
-      await tmpEngineProcessor.start()
+      // A server settings change stops and restarts every engine the plugin
+      // knows about. Stopping empties the address cache, so each start loads
+      // the keys again:
+      const sweepProcessor: UtxoEngineProcessor = {
+        ...tmpEngineProcessor,
+        async start(): Promise<void> {
+          try {
+            await tmpEngineProcessor.loadWifs(privateKeys)
+            if (!activeSweeps.has(abortSweep)) return
+            await tmpEngineProcessor.start()
+          } catch (error: unknown) {
+            // A settings change can make this call, and the sweep must not
+            // wait for a wallet that is not running:
+            abortSweep(error)
+            throw error
+          }
+        }
+      }
 
-      return await sweepTxPromise
+      // The wallet may have been killed while the temporary wallet was made:
+      if (sweepKillCount !== killCount) {
+        throw new Error('The wallet stopped before the sweep finished')
+      }
+      activeSweeps.add(abortSweep)
+      pluginState.addEngine(sweepProcessor)
+      resetIdleTimer()
+      try {
+        const [transaction] = await Promise.all([
+          sweepTxPromise,
+          sweepProcessor.start()
+        ])
+        return transaction
+      } finally {
+        activeSweeps.delete(abortSweep)
+        tmpEmitter.removeAllListeners()
+        if (idleTimer != null) clearTimeout(idleTimer)
+        pluginState.removeEngine(sweepProcessor)
+        await tmpEngineProcessor.stop()
+      }
     },
 
     otherMethods: {}
