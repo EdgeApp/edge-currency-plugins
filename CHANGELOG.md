@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: `refresh` asks the servers for every address's UTXOs again and reports the balances, without a resync.
+- fixed: A send saved while a server's reply is processed no longer leaves its spent coins marked as unspent
+- fixed: A wrong stored address balance is corrected on the next server reply, where it came back at every start before
+
 ## 3.18.0 (2026-11-16)
 
 - added: `accelerate` returns `spendTargets` naming the recipients of the replacement transaction.

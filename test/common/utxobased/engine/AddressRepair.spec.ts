@@ -2,13 +2,13 @@ import { expect } from 'chai'
 import { Disklet, makeMemoryDisklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   JsonObject
 } from 'edge-core-js/types'
 
 import edgeCorePlugins from '../../../../src/index'
-import { noOp, testLog } from '../../../util/testLog'
+import { fakeEngineCallbacks } from '../../../util/fakeEngineCallbacks'
+import { testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
 
 const WALLET_TYPE = 'wallet:litecoin'
@@ -23,22 +23,6 @@ const FLUSH_WAIT_MS = 500
 
 const snooze = async (ms: number): Promise<void> =>
   await new Promise(resolve => setTimeout(resolve, ms))
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 describe('UtxoEngineProcessor address repair', function () {
   this.timeout(20000)
@@ -77,13 +61,14 @@ describe('UtxoEngineProcessor address repair', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: '!' },
       {
-        callbacks,
+        callbacks: fakeEngineCallbacks,
         log: testLog,
         walletLocalDisklet,
         walletLocalEncryptedDisklet: walletLocalDisklet,
         customTokens: {},
         enabledTokenIds: [],
-        userSettings: {}
+        userSettings: {},
+        walletSettings: {}
       }
     )
 

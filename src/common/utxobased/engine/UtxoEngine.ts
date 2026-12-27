@@ -810,6 +810,10 @@ export async function makeUtxoEngine(
       return transaction
     },
 
+    async refresh(): Promise<void> {
+      await engineProcessor.refresh()
+    },
+
     async resyncBlockchain(): Promise<void> {
       // Stops the engine
       await engine.killEngine()

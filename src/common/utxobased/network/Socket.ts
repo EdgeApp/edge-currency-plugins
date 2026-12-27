@@ -268,7 +268,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   // A task resumes with each response or failure, and then makes its next
-  // request or reports with a boolean that it is done:
+  // request or reports with a boolean that it is done. As in doWakeUp, true
+  // means there may be more to do:
   const submitNextTask = <T>(
     generator: WsTaskAsyncGenerator<T>,
     resumed: Promise<IteratorResult<WsTask<T> | boolean, boolean>>
@@ -276,7 +277,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
     resumed
       .then(result => {
         const task = result.value
-        if (typeof task === 'boolean') return
+        if (typeof task === 'boolean') {
+          if (task) wakeUp()
+          return
+        }
         instance.submitTask(task, generator)
       })
       .catch(e => {
