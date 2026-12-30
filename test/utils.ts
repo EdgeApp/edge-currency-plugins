@@ -13,7 +13,6 @@ import {
 
 import { PluginInfo } from '../src/common/plugin/types'
 import { dataLayerTables } from '../src/common/utxobased/db/DataLayer'
-import { EdgeCurrencyPluginNativeIo } from '../src/react-native'
 
 export const makeFakePluginInfo = (): PluginInfo => {
   return {
@@ -245,7 +244,7 @@ const makeFakeFetch = (): EdgeFetchFunction => async (
 }
 
 export const makeFakeNativeIo = (): {
-  'edge-currency-plugins': EdgeCurrencyPluginNativeIo
+  'edge-currency-plugins': object
 } => {
   return {
     'edge-currency-plugins': {}
