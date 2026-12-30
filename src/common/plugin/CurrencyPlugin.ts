@@ -7,9 +7,7 @@ import {
   EdgeCurrencyTools,
   EdgeWalletInfo
 } from 'edge-core-js/types'
-import { setMemletConfig } from 'memlet'
 
-import { EdgeCurrencyPluginNativeIo } from '../../react-native'
 import {
   asUtxoInitOptions,
   asUtxoUserSettings
@@ -21,21 +19,12 @@ import { makePluginState } from './PluginState'
 import { makePluginStore } from './pluginStore'
 import { asInfoPayload, EngineConfig, PluginInfo } from './types'
 
-let hasMemletBeenSet = false
-
 export function makeCurrencyPlugin(
   pluginOptions: EdgeCorePluginOptions,
   pluginInfo: PluginInfo
 ): EdgeCurrencyPlugin {
   const { currencyInfo } = pluginInfo
-  const {
-    initOptions,
-    io,
-    log,
-    nativeIo,
-    pluginDatabase,
-    pluginDisklet
-  } = pluginOptions
+  const { initOptions, io, log, pluginDatabase, pluginDisklet } = pluginOptions
   const currencyTools = makeCurrencyTools(io, pluginInfo)
   const { defaultSettings, pluginId, currencyCode } = currencyInfo
 
@@ -49,23 +38,6 @@ export function makeCurrencyPlugin(
     pluginId,
     pluginStore
   })
-
-  if (!hasMemletBeenSet) {
-    const pluginConfig = nativeIo[
-      'edge-currency-plugins'
-    ] as EdgeCurrencyPluginNativeIo
-
-    const memletConfig = pluginConfig?.memletConfig
-
-    if (memletConfig != null) {
-      setMemletConfig(memletConfig)
-    } else {
-      setMemletConfig({
-        maxMemoryUsage: 50 * 1024 * 1024 // 50MB
-      })
-    }
-    hasMemletBeenSet = true
-  }
 
   // Servers and fees live in `pluginDatabase`. The files that held them are
   // not imported, because both are fetched again within minutes, and one can

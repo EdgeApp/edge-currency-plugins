@@ -58,7 +58,6 @@
     "disklet": "^0.4.5",
     "ecpair": "npm:@edge.app/ecpair@2.1.0-edge.1",
     "edge-sync-client": "^0.2.7",
-    "memlet": "^0.1.7",
     "uri-js": "^4.4.0",
     "url-parse": "^1.5.2",
     "wif-smart": "^2.0.0",
