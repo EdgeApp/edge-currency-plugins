@@ -291,7 +291,7 @@ describe('DataLayer utxo tests', () => {
       blockHeight: 0,
       spent: false
     }
-    await dataLayer.saveUtxo(utxo1)
+    await dataLayer.updateUtxos({ remove: [], save: [utxo1] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([utxo1])
@@ -313,7 +313,7 @@ describe('DataLayer utxo tests', () => {
       blockHeight: 0,
       spent: false
     }
-    await dataLayer.saveUtxo(utxo2)
+    await dataLayer.updateUtxos({ remove: [], save: [utxo2] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([utxo1, utxo2])
@@ -353,7 +353,7 @@ describe('DataLayer utxo tests', () => {
       blockHeight: 0,
       spent: false
     }
-    await dataLayer.saveUtxo(utxoOriginal)
+    await dataLayer.updateUtxos({ remove: [], save: [utxoOriginal] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([utxoOriginal])
@@ -375,7 +375,7 @@ describe('DataLayer utxo tests', () => {
       blockHeight: 0,
       spent: false
     }
-    await dataLayer.saveUtxo(utxoUpdated)
+    await dataLayer.updateUtxos({ remove: [], save: [utxoUpdated] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([utxoUpdated])
@@ -401,7 +401,7 @@ describe('DataLayer utxo tests', () => {
       blockHeight: 0,
       spent: false
     }
-    await dataLayer.saveUtxo(utxo)
+    await dataLayer.updateUtxos({ remove: [], save: [utxo] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([utxo])
@@ -418,7 +418,7 @@ describe('DataLayer utxo tests', () => {
       })
 
     // Remove utxo
-    await dataLayer.removeUtxos(['utxo000001'])
+    await dataLayer.updateUtxos({ remove: ['utxo000001'], save: [] })
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
       expect(utxos).to.eqls([])
@@ -497,7 +497,7 @@ describe('DataLayer utxo tests', () => {
       }
     ]
     for (const utxo of utxos) {
-      await dataLayer.saveUtxo(utxo)
+      await dataLayer.updateUtxos({ remove: [], save: [utxo] })
     }
     // Fetch all
     await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
@@ -911,7 +911,7 @@ describe('DataLayer atomic writes', () => {
 
   it('removes and writes UTXOs together', async () => {
     const dataLayer = await makeFreshDataLayer()
-    await dataLayer.saveUtxo(makeUtxo('old'))
+    await dataLayer.updateUtxos({ remove: [], save: [makeUtxo('old')] })
 
     await dataLayer.updateUtxos({
       remove: ['old'],
@@ -924,7 +924,7 @@ describe('DataLayer atomic writes', () => {
 
   it('keeps the old UTXOs when the write fails', async () => {
     const dataLayer = await makeFreshDataLayer()
-    await dataLayer.saveUtxo(makeUtxo('old'))
+    await dataLayer.updateUtxos({ remove: [], save: [makeUtxo('old')] })
 
     let failed = false
     try {

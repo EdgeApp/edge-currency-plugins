@@ -1,6 +1,6 @@
 import * as bs from 'biggystring'
 import { Disklet } from 'disklet'
-import { EdgeParsedUri } from 'edge-core-js/types'
+import { EdgeLog, EdgeParsedUri } from 'edge-core-js/types'
 
 import { ChangePath, CurrencyFormat, EngineInfo } from '../../plugin/types'
 import { UtxoData } from '../db/types'
@@ -191,6 +191,7 @@ export const fetchOrDeriveXprivFromKeys = async (args: {
   privateKey: PrivateKey
   walletLocalEncryptedDisklet: Disklet
   coin: string
+  log: EdgeLog
 }): Promise<CurrencyFormatKeys> => {
   const filename = 'walletKeys.json'
   let keys: CurrencyFormatKeys
@@ -199,10 +200,13 @@ export const fetchOrDeriveXprivFromKeys = async (args: {
     keys = JSON.parse(data)
   } catch (e) {
     keys = deriveXprivFromKeys(args)
-    await args.walletLocalEncryptedDisklet.setText(
-      filename,
-      JSON.stringify(keys)
-    )
+    // The file only saves deriving them again, so a failed write must not fail
+    // the signing that asked:
+    await args.walletLocalEncryptedDisklet
+      .setText(filename, JSON.stringify(keys))
+      .catch((error: unknown) => {
+        args.log.error('Cannot cache the derived wallet keys', error)
+      })
   }
   return keys
 }

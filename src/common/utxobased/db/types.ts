@@ -9,6 +9,7 @@ import {
   asValue,
   Cleaner
 } from 'cleaners'
+import { EdgeMemo } from 'edge-core-js/types'
 
 import { SoftPick } from '../../../util/typeUtil'
 import { asCurrencyFormat } from '../../plugin/currencyFormat'
@@ -95,6 +96,8 @@ export interface TransactionData {
   ourIns: string[]
   ourOuts: string[]
   ourAmount: string
+  /** Only on a transaction read from the database, which owns them. */
+  memos?: EdgeMemo[]
 }
 
 export interface TransactionDataOutput {
@@ -131,7 +134,7 @@ export const asTransactionDataInput = asObject({
   txId: asString
 }) as Cleaner<TransactionDataInput>
 
-export const asTransactionData = asObject<TransactionData>({
+export const asTransactionData = asObject<Omit<TransactionData, 'memos'>>({
   txid: asString,
   hex: asString,
   blockHeight: asNumber,

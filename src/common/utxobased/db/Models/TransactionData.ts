@@ -118,7 +118,9 @@ export const toEdgeTransaction = async (
     date: tx.date,
     feeRateUsed: getFeeRateUsed(tx),
     isSend: lt(tx.ourAmount, '0'),
-    memos: [],
+    // The core overwrites its stored memos with these, and no server reports
+    // any, so this returns the stored ones:
+    memos: tx.memos ?? [],
     nativeAmount: tx.ourAmount,
     networkFee: tx.fees,
     networkFees: [

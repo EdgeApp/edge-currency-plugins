@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- changed: Store wallet addresses, UTXOs and transactions in the core's transaction database
+- changed: Import existing wallet files into the database on first start
+- changed: Require edge-core-js 2.57.0 or later
+- deprecated: Unused `memletConfig` option of `makePluginIo`
+- fixed: An interrupted send or fee bump no longer loses UTXOs
+- fixed: Address sync no longer overwrites a newer balance with an older one
+- fixed: Child-pays-for-parent spends find the outputs of the parent
+- security: Keep private keys of a sweep out of transactions and logs
+
 ## 3.18.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.
