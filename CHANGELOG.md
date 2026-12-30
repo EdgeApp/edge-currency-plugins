@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- added: `getDisplayPublicKeyParts` tools method, listing each xpub by address format.
+
 ## 3.18.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

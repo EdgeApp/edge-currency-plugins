@@ -91,6 +91,8 @@ describe('engine.spec', function () {
       onNewTokens() {},
       onSeenTxCheckpoint() {},
       onStakingStatusChanged() {},
+      onSubscribeAddresses() {},
+      onSyncStatusChanged() {},
       onTokenBalanceChanged() {},
       onTransactions(transactionEvents) {
         fakeLogger.info('onTransactions:', transactionEvents)
@@ -113,7 +115,8 @@ describe('engine.spec', function () {
       walletLocalEncryptedDisklet: walletLocalDisklet,
       customTokens: {},
       enabledTokenIds: [],
-      userSettings: tests.ChangeSettings
+      userSettings: tests.ChangeSettings,
+      walletSettings: {}
     }
 
     describe(`Engine Creation Errors for Wallet type ${WALLET_TYPE}`, function () {
@@ -369,11 +372,14 @@ describe('engine.spec', function () {
         }
         done()
       })
-      it('get public key', function (done) {
-        if (engine.getDisplayPublicSeed != null) {
-          engine.getDisplayPublicSeed()
-        }
-        done()
+      it('get public key', function () {
+        // The app hashes this text, which means the order has to stay stable:
+        const { bip32, bip44, bip49, bip84 } = keys.publicKeys
+        const expected = [bip32, bip44, bip49, bip84].filter(
+          xpub => xpub != null
+        )
+        assert.isNotEmpty(expected)
+        assert.equal(engine.getDisplayPublicSeed?.(), expected.join('\n'))
       })
     })
 

@@ -3,6 +3,7 @@ import * as bip39 from 'bip39'
 import { asMaybe, uncleaner } from 'cleaners'
 import {
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -21,8 +22,19 @@ import {
   inferPrivateKeyFormat,
   PrivateKey
 } from '../utxobased/keymanager/cleaners'
-import { EncodeUriMetadata, ExtendedParseUri, PluginInfo } from './types'
+import {
+  CurrencyFormat,
+  EncodeUriMetadata,
+  ExtendedParseUri,
+  PluginInfo
+} from './types'
 import { getFormatsForNetwork } from './utils'
+
+/**
+ * The order the GUI lists a wallet's display public keys,
+ * newest address format first.
+ */
+const displayFormats: CurrencyFormat[] = ['bip84', 'bip49', 'bip44', 'bip32']
 
 /**
  * The core currency plugin.
@@ -104,6 +116,25 @@ export function makeCurrencyTools(
       // unsafeWalletInfo which contains the private key.
       const safeWalletInfo = asCurrencySafeWalletInfo(unsafeWalletInfo)
       return safeWalletInfo.keys.publicKey
+    },
+
+    async getDisplayPublicKeyParts(
+      publicWalletInfo: EdgeWalletInfo
+    ): Promise<EdgeDisplayKeyPart[]> {
+      const { publicKeys } = asCurrencySafeWalletInfo(
+        publicWalletInfo
+      ).keys.publicKey
+
+      const out: EdgeDisplayKeyPart[] = []
+      for (const format of displayFormats) {
+        const value = publicKeys[format]
+        if (value == null || value.trim() === '') continue
+        // An xpub cannot spend, and users paste it into other apps. It is not
+        // marked as secret:
+        out.push({ name: `${format}Xpub`, value, secret: false })
+      }
+      if (out.length === 0) throw new Error('Missing wallet public keys')
+      return out
     },
 
     async parseUri(uri: string): Promise<ExtendedParseUri> {

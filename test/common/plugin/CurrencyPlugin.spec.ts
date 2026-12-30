@@ -4,6 +4,8 @@ import {
   EdgeCorePluginOptions,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
+  JsonObject,
   makeFakeIo
 } from 'edge-core-js'
 import { before, describe, it } from 'mocha'
@@ -162,6 +164,41 @@ describe('currencyPlugins.spec', () => {
       })
     })
 
+    describe(`getDisplayPublicKeyParts for Wallet type ${WALLET_TYPE}`, function () {
+      this.timeout(10000)
+      before('Plugin', async function () {
+        if (tools == null) {
+          tools = await plugin.makeCurrencyTools()
+        }
+      })
+
+      it('Lists each stored xpub as a bare value', async function () {
+        const keys = await tools.createPrivateKey(WALLET_TYPE)
+        const publicKeys = await tools.derivePublicKey({
+          type: WALLET_TYPE,
+          keys: { [keyName]: keys[keyName], format: WALLET_FORMAT },
+          id: '!'
+        })
+        const parts = await getParts(tools, WALLET_TYPE, publicKeys)
+
+        const main = parts.find(part => part.name === `${WALLET_FORMAT}Xpub`)
+        assert.equal(main?.value, fixture.xpub)
+
+        const names = parts.map(part => part.name)
+        assert.equal(new Set(names).size, names.length)
+        for (const part of parts) {
+          assert.isFalse(part.secret)
+          assert.notMatch(part.value, /\s/)
+        }
+        assert.sameMembers(
+          parts.map(part => part.value),
+          Object.values<string | undefined>(publicKeys.publicKeys).filter(
+            (xpub): xpub is string => xpub != null
+          )
+        )
+      })
+    })
+
     describe(`parseUri for Wallet type ${WALLET_TYPE}`, function () {
       before('Plugin', async function () {
         if (tools == null) {
@@ -231,3 +268,86 @@ describe('currencyPlugins.spec', () => {
     })
   }
 })
+
+describe('Bitcoin getDisplayPublicKeyParts', function () {
+  this.timeout(10000)
+
+  const walletType = 'wallet:bitcoin'
+  const fakeIo = makeFakeIo()
+  let tools: EdgeCurrencyTools
+
+  before('Plugin', async function () {
+    const factory = edgeCorePlugins.bitcoin
+    if (typeof factory !== 'function') throw new TypeError('Bad plugin')
+    const corePlugin: EdgeCorePlugin = factory({
+      initOptions: {},
+      infoPayload: {},
+      io: { ...fakeIo, random: size => new Uint8Array(size).fill(1) },
+      log: testLog,
+      nativeIo: makeFakeNativeIo(),
+      pluginDisklet: fakeIo.disklet
+    })
+    tools = await (corePlugin as EdgeCurrencyPlugin).makeCurrencyTools()
+  })
+
+  async function deriveParts(format: string): Promise<EdgeDisplayKeyPart[]> {
+    const keys = await tools.createPrivateKey(walletType, { format })
+    const publicKeys = await tools.derivePublicKey({
+      type: walletType,
+      keys,
+      id: '!'
+    })
+    return await getParts(tools, walletType, publicKeys)
+  }
+
+  it('Lists the zpub and then the ypub for a segwit wallet', async function () {
+    const parts = await deriveParts('bip49')
+    assert.deepEqual(
+      parts.map(part => [part.name, part.value.slice(0, 4)]),
+      [
+        ['bip84Xpub', 'zpub'],
+        ['bip49Xpub', 'ypub']
+      ]
+    )
+  })
+
+  for (const format of ['bip44', 'bip32']) {
+    it(`Lists a single xpub for a ${format} wallet`, async function () {
+      const parts = await deriveParts(format)
+      assert.deepEqual(
+        parts.map(part => [part.name, part.value.slice(0, 4)]),
+        [[`${format}Xpub`, 'xpub']]
+      )
+    })
+  }
+
+  it('Lists only the stored formats, newest first', async function () {
+    const parts = await getParts(tools, walletType, {
+      publicKeys: { bip32: ' ', bip44: 'xpub', bip49: '', bip84: 'zpub' }
+    })
+    assert.deepEqual(parts, [
+      { name: 'bip84Xpub', value: 'zpub', secret: false },
+      { name: 'bip44Xpub', value: 'xpub', secret: false }
+    ])
+  })
+
+  it('Rejects if the wallet has no public keys', async function () {
+    for (const publicKeys of [{}, { bip49: '', bip84: ' ' }]) {
+      await assert.isRejected(
+        getParts(tools, walletType, { publicKeys }),
+        'Missing wallet public keys'
+      )
+    }
+  })
+})
+
+async function getParts(
+  tools: EdgeCurrencyTools,
+  type: string,
+  keys: JsonObject
+): Promise<EdgeDisplayKeyPart[]> {
+  if (tools.getDisplayPublicKeyParts == null) {
+    throw new Error('No getDisplayPublicKeyParts')
+  }
+  return await tools.getDisplayPublicKeyParts({ type, keys, id: '!' })
+}
