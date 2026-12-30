@@ -169,6 +169,10 @@ export async function makeUtxoEngine(
   // cancels them all.
   const activeSweeps = new Set<() => Promise<void>>()
 
+  // The private keys (WIFs) that sign a sweep, by its unsigned transaction.
+  // The core logs and saves an `EdgeTransaction`, so keys stay out of it.
+  const sweepWifsByTx = new Map<string, string[]>()
+
   /**
    * This is a stateful function, which means it is both a setter and a getter.
    * The state is the cached seenTxCheckpoint for the engine during runtime.
@@ -504,6 +508,7 @@ export async function makeUtxoEngine(
       pluginState.removeEngine(engineProcessor)
 
       await Promise.all([...activeSweeps].map(async cancel => await cancel()))
+      sweepWifsByTx.clear()
     },
 
     getBalance(_opts: EdgeTokenIdOptions): string {
@@ -822,6 +827,9 @@ export async function makeUtxoEngine(
       const networkFee = tx.fee.toString()
       nativeAmount = bs.sub(nativeAmount, networkFee)
 
+      const { privateKeys, ...safeSpendInfo } = edgeSpendInfo
+      if (privateKeys != null) sweepWifsByTx.set(tx.hex, privateKeys)
+
       const otherParams: UtxoTxOtherParams = {
         unsignedTx: tx.hex,
         psbt: {
@@ -829,7 +837,7 @@ export async function makeUtxoEngine(
           inputs: tx.inputs,
           outputs: tx.outputs
         },
-        edgeSpendInfo,
+        edgeSpendInfo: safeSpendInfo,
         ourScriptPubkeys
       }
 
@@ -986,7 +994,7 @@ export async function makeUtxoEngine(
       const otherParams = transaction.otherParams as UtxoTxOtherParams
       if (otherParams == null) throw new Error('Invalid transaction data')
 
-      const { psbt, edgeSpendInfo }: UtxoTxOtherParams = otherParams
+      const { psbt, unsignedTx }: UtxoTxOtherParams = otherParams
       if (psbt == null) throw new Error('Invalid transaction data')
 
       const privateKey = asMaybeCurrencyPrivateKey(privateKeys)
@@ -1001,13 +1009,14 @@ export async function makeUtxoEngine(
         coin: coinInfo.name
       })
 
-      // Use the privateKeys (WIFs) from spendInfo, otherwise get them from the
-      // PBST inputs.
+      // Use the private keys (WIFs) of a sweep, otherwise get them from the
+      // PSBT inputs.
+      const sweepWifs = sweepWifsByTx.get(unsignedTx)
       const privateKeyEncodings = await (async (): Promise<
         PrivateKeyEncoding[]
       > => {
-        if (edgeSpendInfo?.privateKeys != null) {
-          return edgeSpendInfo.privateKeys.map(wif =>
+        if (sweepWifs != null) {
+          return sweepWifs.map(wif =>
             walletTools.getPrivateKeyEncodingFromWif(wif)
           )
         } else {
