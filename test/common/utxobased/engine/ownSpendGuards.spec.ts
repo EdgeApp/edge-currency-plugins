@@ -747,6 +747,39 @@ describe('own-spend guards in the engine', function () {
     })
   })
 
+  describe('private keys of a sweep', function () {
+    it('sign the transaction without entering it', async function () {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      await dataLayer.saveUtxo(ownUtxo())
+      const { log, lines } = makeRecordingLog()
+      const engine = await makeEngine(txDatabase, log)
+      const wif = ECPair.fromPrivateKey(Buffer.from(privateKey, 'hex')).toWIF()
+
+      const unsigned = await engine.makeSpend({
+        tokenId: null,
+        privateKeys: [wif],
+        spendTargets: [
+          { publicAddress: RECIPIENT_ADDRESS, nativeAmount: '40000' }
+        ]
+      })
+      expect(unsigned.otherParams?.edgeSpendInfo).to.not.equal(undefined)
+      expect(JSON.stringify(unsigned)).to.not.include(wif)
+
+      // The bridge hands back a copy. The previous transaction is not stored,
+      // so only the sweep's own key can sign:
+      const copy: EdgeTransaction = {
+        ...unsigned,
+        otherParams: { ...unsigned.otherParams }
+      }
+      const signed = await engine.signTx(copy, keys)
+      expect(signed.signedTx).to.not.equal('')
+      expect(JSON.stringify(signed)).to.not.include(wif)
+      expect(lines.map(line => line.text).join()).to.not.include(wif)
+      await engine.killEngine()
+    })
+  })
+
   describe('sweepPrivateKeys()', function () {
     type MakeScratch = NonNullable<EdgeTxDatabase['makeScratch']>
 
