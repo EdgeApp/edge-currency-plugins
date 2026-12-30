@@ -3,6 +3,7 @@ import { makeFakeIo } from 'edge-core-js'
 import {
   EdgeFetchOptions,
   EdgeFetchResponse,
+  EdgeLog,
   EdgeTransaction
 } from 'edge-core-js/types'
 import WS from 'ws'
@@ -23,13 +24,17 @@ import {
   ServerStates
 } from '../../../../src/common/utxobased/engine/ServerStates'
 import { SafeWalletInfo } from '../../../../src/common/utxobased/keymanager/cleaners'
-import { makeFakeLog, makeFakePluginInfo } from '../../../utils'
+import {
+  makeFakeLog,
+  makeFakePluginInfo,
+  makeRecordingLog
+} from '../../../utils'
 
 const TXID = 'deadbeef'
 const WS_PORT = 8556
 const WS_URI = `ws://localhost:${WS_PORT}`
 
-type HttpBehavior = 'ok' | 'fail' | 'hang'
+type HttpBehavior = 'ok' | 'fail' | 'hang' | 'page'
 
 interface FakeHttp {
   calls: string[]
@@ -65,10 +70,18 @@ const makeFakeHttp = (behaviors: { [uri: string]: HttpBehavior }): FakeHttp => {
           json: async () => ({ result: TXID })
         } as unknown) as EdgeFetchResponse
       }
+      if (behavior === 'page') {
+        return ({
+          ok: false,
+          status: 502,
+          text: async () => '<html><h1>Bad gateway: 502: proxy</h1></html>'
+        } as unknown) as EdgeFetchResponse
+      }
       return ({
         ok: false,
         status: 500,
-        json: async () => ({})
+        json: async () => ({}),
+        text: async () => `{"error":"-26: dust, ${'0a'.repeat(200)}"}`
       } as unknown) as EdgeFetchResponse
     }
   }
@@ -110,6 +123,7 @@ const makeTestServerStates = (
     serverConfigs?: ServerConfig[]
     nowNodesApiKey?: string | null
     broadcastTimeoutMs?: number
+    log?: EdgeLog
   } = {}
 ): ServerStates => {
   const { nowNodesApiKey = 'test-key' } = options
@@ -121,7 +135,7 @@ const makeTestServerStates = (
     engineEmitter: new EngineEmitter(),
     initOptions: nowNodesApiKey == null ? {} : { nowNodesApiKey },
     io: { ...makeFakeIo(), fetchCors: http.fetchCors },
-    log: makeFakeLog(),
+    log: options.log ?? makeFakeLog(),
     pluginInfo,
     pluginState: fakePluginState,
     walletInfo: fakeWalletInfo,
@@ -204,6 +218,8 @@ describe('ServerStates.broadcastTx', function () {
 
     expect(error).to.be.instanceOf(Error)
     expect((error as Error).message).to.include('HTTP 500')
+    // What the server said, without the transaction it echoes:
+    expect((error as Error).message).to.include('-26: dust, [hex]')
     expect(http.calls).to.have.lengthOf(2)
   })
 
@@ -291,6 +307,42 @@ describe('ServerStates.broadcastTx', function () {
 
     expect((error as Error).message).to.include('No available connections')
     expect(http.calls).to.have.lengthOf(0)
+  })
+
+  it('logs a failed broadcast without the transaction', async () => {
+    const http = makeFakeHttp({ 'https://http-a.test': 'fail' })
+    const { log, lines } = makeRecordingLog()
+    const serverStates = makeTestServerStates(http, ['https://http-a.test'], {
+      log
+    })
+    let error: unknown
+    await serverStates
+      .broadcastTx({
+        ...transaction,
+        otherParams: { edgeSpendInfo: { privateKeys: ['secret wif'] } }
+      })
+      .catch((e: unknown) => (error = e))
+    expect(error).to.not.equal(undefined)
+    const text = lines.map(line => line.text).join('\n')
+    expect(text).to.include(`broadcastTx fail: ${transaction.txid}`)
+    expect(text).to.not.include('secret wif')
+    expect(text).to.not.include('edgeSpendInfo')
+  })
+
+  it("logs a proxy's error page, and leaves it out of the error", async () => {
+    const http = makeFakeHttp({ 'https://http-a.test': 'page' })
+    const { log, lines } = makeRecordingLog()
+    const serverStates = makeTestServerStates(http, ['https://http-a.test'], {
+      log
+    })
+    const message = await serverStates.broadcastTx(transaction).then(
+      () => 'sent',
+      (error: unknown) => String(error)
+    )
+    expect(message).to.match(/Blockbook: HTTP 502$/)
+    const warning = lines.find(({ text }) => text.includes('refused'))
+    expect(warning?.level).to.equal('warn')
+    expect(warning?.text).to.include('HTTP 502: <html><h1>Bad gateway')
   })
 
   it('times out an HTTP server that accepts and never answers', async () => {
@@ -423,6 +475,29 @@ describe('ServerStates.broadcastTx', function () {
       // Settled by the server's refusal, not by the 30s request timeout:
       expect(Date.now() - start).to.be.lessThan(5000)
       expect(http.calls).to.have.lengthOf(0)
+    })
+
+    it('keeps the password of a custom server out of the log and the error', async () => {
+      sendTransactionReply = 'refuse'
+      const uri = `ws://user:hunter2@localhost:${WS_PORT}/sesame`
+      const { log, lines } = makeRecordingLog()
+      serverStates = makeTestServerStates(makeFakeHttp({}), [], { log })
+      serverStates.setServerList([uri])
+      serverStates.refillServers()
+      await waitFor(
+        () => serverStates.getServerState(uri)?.blockbook.isConnected === true
+      )
+      const message = await serverStates.broadcastTx(transaction).then(
+        () => 'sent',
+        (error: unknown) => String(error)
+      )
+      serverStates.stop()
+
+      const text = [message, ...lines.map(line => line.text)].join('\n')
+      expect(text).to.include(`${WS_URI} ** Connected **`)
+      expect(text).to.include(`broadcastTx attempt failed for ${WS_URI}: `)
+      expect(text).to.not.include('hunter2')
+      expect(text).to.not.include('sesame')
     })
 
     it('rejects instead of hanging when every socket and HTTP attempt fails', async () => {
