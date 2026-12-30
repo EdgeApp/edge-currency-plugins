@@ -8,6 +8,8 @@ import {
   fetchOrDeriveXprivFromKeys
 } from '../../../../src/common/utxobased/engine/utils'
 import { PrivateKey } from '../../../../src/common/utxobased/keymanager/cleaners'
+import { testLog } from '../../../util/testLog'
+import { makeRecordingLog } from '../../../utils'
 
 /**
  * The xprivs, derived once and kept on the wallet's encrypted disklet.
@@ -29,7 +31,8 @@ describe('extended private key cache', function () {
     const first = await fetchOrDeriveXprivFromKeys({
       privateKey: privateKey(seedA),
       walletLocalEncryptedDisklet,
-      coin: 'bitcoin'
+      coin: 'bitcoin',
+      log: testLog
     })
     expect(first).deep.equals(
       deriveXprivFromKeys({ privateKey: privateKey(seedA), coin: 'bitcoin' })
@@ -46,9 +49,36 @@ describe('extended private key cache', function () {
     const second = await fetchOrDeriveXprivFromKeys({
       privateKey: privateKey(seedB),
       walletLocalEncryptedDisklet,
-      coin: 'bitcoin'
+      coin: 'bitcoin',
+      log: testLog
     })
     expect(second).deep.equals(first)
+  })
+
+  it('returns the keys when the file cannot be written', async function () {
+    const { log, lines } = makeRecordingLog()
+    const derived = deriveXprivFromKeys({
+      privateKey: privateKey(seedA),
+      coin: 'bitcoin'
+    })
+    const keys = await fetchOrDeriveXprivFromKeys({
+      privateKey: privateKey(seedA),
+      walletLocalEncryptedDisklet: {
+        ...makeMemoryDisklet(),
+        setText: async () => {
+          throw new Error('disk full')
+        }
+      },
+      coin: 'bitcoin',
+      log
+    })
+    expect(keys).deep.equals(derived)
+    expect(lines.map(line => line.level)).deep.equals(['error'])
+    expect(lines[0].text).includes('disk full')
+    for (const xpriv of Object.values(derived)) {
+      // Not `includes`, whose failure message would print the key:
+      expect(lines[0].text.includes(String(xpriv))).equals(false)
+    }
   })
 
   it('has no table for keys in the database', function () {

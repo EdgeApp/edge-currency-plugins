@@ -146,6 +146,26 @@ describe('UtxoEngineProcessor address repair', function () {
     )
   })
 
+  it('reads the stored addresses once per branch', async function () {
+    const db = await makeSyncedDatabase()
+    const count = (await readAddresses(db)).length
+    let reads = 0
+    const { findRows, getRows } = db
+    db.findRows = async (table, query) => {
+      if (table === 'address') ++reads
+      return await findRows(table, query)
+    }
+    db.getRows = async queries => {
+      if (queries.some(({ table }) => table === 'address')) ++reads
+      return await getRows(queries)
+    }
+    const engine = await makeEngine(db)
+    reads = 0
+    await initialize(engine)
+    expect(count).greaterThan(20)
+    expect(reads).lessThan(count)
+  })
+
   it('retries initialization after it fails', async function () {
     const db = await makeSyncedDatabase()
 
