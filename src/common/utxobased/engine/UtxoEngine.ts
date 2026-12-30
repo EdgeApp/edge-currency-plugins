@@ -170,8 +170,13 @@ export async function makeUtxoEngine(
   const activeSweeps = new Set<() => Promise<void>>()
 
   // The private keys (WIFs) that sign a sweep, by its unsigned transaction.
-  // The core logs and saves an `EdgeTransaction`, so keys stay out of it.
+  // The core logs and saves an `EdgeTransaction`, so keys stay out of it. They
+  // stay until the sweep is saved, because a wallet can pause or resync before
+  // the user confirms, and a failed broadcast signs again.
   const sweepWifsByTx = new Map<string, string[]>()
+
+  // Counts the kills, so a start can tell that the engine was killed since:
+  let killCount = 0
 
   /**
    * This is a stateful function, which means it is both a setter and a getter.
@@ -497,18 +502,21 @@ export async function makeUtxoEngine(
         metadata.state.balance
       )
 
+      const startKillCount = killCount
       pluginState.addEngine(engineProcessor)
       await fees.start()
+      if (killCount !== startKillCount) return
       await engineProcessor.start()
     },
 
     async killEngine(): Promise<void> {
-      await engineProcessor.stop()
-      fees.stop()
+      // Before anything waits, so nothing restarts the engine meanwhile:
+      ++killCount
       pluginState.removeEngine(engineProcessor)
+      fees.stop()
+      await engineProcessor.stop()
 
       await Promise.all([...activeSweeps].map(async cancel => await cancel()))
-      sweepWifsByTx.clear()
     },
 
     getBalance(_opts: EdgeTokenIdOptions): string {
@@ -544,12 +552,14 @@ export async function makeUtxoEngine(
           )
         }
       }
-      const id = await engineProcessor.broadcastTx(transaction).catch(err => {
-        if (String(err).includes('Error: Blockbook Error: -26: dust')) {
-          throw new DustSpendError()
-        }
-        throw err
-      })
+      const id = await engineProcessor
+        .broadcastTx(transaction)
+        .catch((error: unknown) => {
+          if (String(error).includes('-26: dust')) {
+            throw new DustSpendError()
+          }
+          throw error
+        })
       if (id !== transaction.txid) {
         throw new Error('broadcast response txid does not match original')
       }
@@ -764,14 +774,22 @@ export async function makeUtxoEngine(
           txId: txOptions.CPFP
         })
         if (childTx == null) throw new Error('transaction not found')
-        const utxos: UtxoData[] = []
-        for (const txid of childTx.ourOuts) {
-          const [output] = await makeSpendDataLayer.fetchUtxos({
-            utxoIds: [txid]
-          })
-          if (output != null) utxos.push(output)
+        // An empty id list would fetch every coin in the wallet:
+        const ownOutputs =
+          childTx.ourOuts.length === 0
+            ? []
+            : await makeSpendDataLayer.fetchUtxos({
+                utxoIds: childTx.ourOuts.map(n => `${childTx.txid}_${n}`)
+              })
+        const unspentOutputs = ownOutputs.filter(
+          (utxo): utxo is UtxoData => utxo != null && !utxo.spent
+        )
+        if (unspentOutputs.length === 0) {
+          throw new Error('CPFP: the transaction has no unspent output to use')
         }
-        maxUtxo = utxos.reduce((a, b) => (bs.gt(a.value, b.value) ? a : b))
+        maxUtxo = unspentOutputs.reduce((a, b) =>
+          bs.gt(a.value, b.value) ? a : b
+        )
         // cpfp just sends to change, no target addresses are required
         targets = []
       }
@@ -783,7 +801,7 @@ export async function makeUtxoEngine(
           ? edgeSpendInfo.enableRbf ?? spendInfoOtherParams.enableRbf ?? true
           : false
 
-      log.warn(`spend: Using fee rate ${feeRate} sat/B`)
+      log(`spend: Using fee rate ${feeRate} sat/B`)
       const subtractFee =
         txOptions.subtractFee != null ? txOptions.subtractFee : false
       const tx = makeTx({
@@ -871,12 +889,12 @@ export async function makeUtxoEngine(
 
     async resyncBlockchain(): Promise<void> {
       // Stops the engine
-      await engine.killEngine()
+      const killing = engine.killEngine()
+      const resyncKillCount = killCount
+      await killing
 
       try {
-        // The addresses and coins, then the balance they add up to:
-        await dataLayer.clearAll()
-        await metadata.clear()
+        await dataLayer.clearAll(metadata.clear)
       } finally {
         // The wallet syncs without these, so none of them can keep the engine
         // from starting again:
@@ -894,55 +912,62 @@ export async function makeUtxoEngine(
         await tolerate(deleteBaselets(legacyDisklet), 'delete the old files')
         await tolerate(pluginState.refreshServers(), 'refresh the servers')
 
-        // Restart the engine
-        await engine.startEngine()
+        // Restart the engine, unless the core has killed it meanwhile
+        if (killCount === resyncKillCount) await engine.startEngine()
       }
     },
 
     async saveTx(edgeTx: EdgeTransaction): Promise<void> {
-      // If the transaction being saved replaces a transaction, update it.
-      const replacedTxid: string | undefined = edgeTx.otherParams?.replacedTxid
-      if (replacedTxid != null) {
-        // Get the replaced transaction using the replacedTxid
-        const [rbfTx] = await dataLayer.fetchTransactions({
-          txId: replacedTxid
+      // As one piece of work, so a resync cannot clear the wallet partway:
+      await engineProcessor.runBeforeStop(async () => {
+        // If the transaction being saved replaces a transaction, update it.
+        const replacedTxid: string | undefined =
+          edgeTx.otherParams?.replacedTxid
+        if (replacedTxid != null) {
+          // Get the replaced transaction using the replacedTxid
+          const [rbfTx] = await dataLayer.fetchTransactions({
+            txId: replacedTxid
+          })
+          if (rbfTx != null) {
+            rbfTx.blockHeight = -1
+            await dataLayer.saveTransaction({
+              tx: rbfTx
+            })
+            const rbfEdgeTx = await toEdgeTransaction({
+              dataLayer,
+              pluginInfo,
+              tx: rbfTx,
+              walletId: walletInfo.id,
+              walletTools
+            })
+            emitter.emit(EngineEvent.TRANSACTIONS, [
+              { isNew: false, transaction: rbfEdgeTx }
+            ])
+          }
+        }
+
+        const tx = fromEdgeTransaction(edgeTx)
+
+        // One write, so no crash can record a send without its change output:
+        const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
+        await dataLayer.saveTransactionWithUtxos({
+          tx,
+          scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
+          utxos: ownUtxos,
+          known: {
+            feeRateUsed: edgeTx.feeRateUsed,
+            memos: edgeTx.memos,
+            ourReceiveAddresses: edgeTx.ourReceiveAddresses
+          }
         })
-        if (rbfTx != null) {
-          rbfTx.blockHeight = -1
-          await dataLayer.saveTransaction({
-            tx: rbfTx
-          })
-          const rbfEdgeTx = await toEdgeTransaction({
-            dataLayer,
-            pluginInfo,
-            tx: rbfTx,
-            walletId: walletInfo.id,
-            walletTools
-          })
-          emitter.emit(EngineEvent.TRANSACTIONS, [
-            { isNew: false, transaction: rbfEdgeTx }
-          ])
-        }
-      }
 
-      const tx = fromEdgeTransaction(edgeTx)
+        // Reconcile the wider UTXO set and emit the balance change, which is
+        // measured against the balance each address last reported.
+        await engineProcessor.processUtxos(ownUtxos)
 
-      // One write, so no crash can record a send without its change output:
-      const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
-      await dataLayer.saveTransactionWithUtxos({
-        tx,
-        scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
-        utxos: ownUtxos,
-        known: {
-          feeRateUsed: edgeTx.feeRateUsed,
-          memos: edgeTx.memos,
-          ourReceiveAddresses: edgeTx.ourReceiveAddresses
-        }
+        const unsignedTx = edgeTx.otherParams?.unsignedTx
+        if (unsignedTx != null) sweepWifsByTx.delete(unsignedTx)
       })
-
-      // Reconcile the wider UTXO set and emit the balance change, which is
-      // measured against the balance each address last reported.
-      await engineProcessor.processUtxos(ownUtxos)
     },
 
     async signMessage(
@@ -975,7 +1000,8 @@ export async function makeUtxoEngine(
       const xprivKeys = await fetchOrDeriveXprivFromKeys({
         privateKey,
         walletLocalEncryptedDisklet,
-        coin: coinInfo.name
+        coin: coinInfo.name,
+        log
       })
 
       const signature = await walletTools.signMessageBase64({
@@ -1006,7 +1032,8 @@ export async function makeUtxoEngine(
       const xprivKeys = await fetchOrDeriveXprivFromKeys({
         privateKey,
         walletLocalEncryptedDisklet,
-        coin: coinInfo.name
+        coin: coinInfo.name,
+        log
       })
 
       // Use the private keys (WIFs) of a sweep, otherwise get them from the
@@ -1206,8 +1233,8 @@ export async function makeUtxoEngine(
                     nonceDataLayer = tmpDataLayer
                     const tx = await engine.makeSpend(spendInfo)
                     resolve(tx)
-                  } catch (e) {
-                    reject(e)
+                  } catch (error: unknown) {
+                    reject(error)
                   }
                 }
               }
@@ -1217,6 +1244,12 @@ export async function makeUtxoEngine(
 
         const processor = makeUtxoEngineProcessor({
           ...config,
+          // Nothing else tells the caller that the sweep cannot finish:
+          onSaveError: (error: unknown) => {
+            rejectSweep?.(
+              error instanceof Error ? error : new Error(String(error))
+            )
+          },
           dataLayer: tmpDataLayer,
           emitter: tmpEmitter,
           engineOptions: {

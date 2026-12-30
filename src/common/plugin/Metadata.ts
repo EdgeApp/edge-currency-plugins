@@ -1,5 +1,5 @@
 import { add } from 'biggystring'
-import { EdgeLog, EdgeTxDatabase } from 'edge-core-js/types'
+import { EdgeLog, EdgeTableKeys, EdgeTxDatabase } from 'edge-core-js/types'
 
 import { WALLET_META_KEY } from '../utxobased/db/DataLayer'
 import AwaitLock from '../utxobased/engine/await-lock'
@@ -19,7 +19,12 @@ interface MetadataConfig {
 
 export interface Metadata {
   state: LocalWalletMetadata
-  clear: () => Promise<void>
+
+  /**
+   * Sets the balance back to zero. The rows it added up are removed in the
+   * same write, so a failure leaves both or neither.
+   */
+  clear: (removeRows: EdgeTableKeys[]) => Promise<void>
 }
 
 export const makeMetadata = async (
@@ -43,10 +48,14 @@ export const makeMetadata = async (
     get state() {
       return cache
     },
-    clear: async () => {
+    clear: async removeRows => {
       await withLock(async () => {
-        const cleanCache = await resetMetadata()
-        Object.assign(cache, cleanCache)
+        const data = makeEmptyMetadata()
+        await db.batchWrite({
+          removeRows,
+          putRows: [{ table: 'meta', rows: [{ ...data, id: WALLET_META_KEY }] }]
+        })
+        Object.assign(cache, data)
       })
     }
   }
@@ -115,12 +124,14 @@ export const makeMetadata = async (
     }
   }
 
+  const makeEmptyMetadata = (): LocalWalletMetadata => ({
+    balance: '0',
+    addressBalances: {},
+    lastSeenBlockHeight: 0
+  })
+
   const resetMetadata = async (): Promise<LocalWalletMetadata> => {
-    const data: LocalWalletMetadata = {
-      balance: '0',
-      addressBalances: {},
-      lastSeenBlockHeight: 0
-    }
+    const data = makeEmptyMetadata()
     await setMetadata(data)
     return data
   }

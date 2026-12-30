@@ -117,7 +117,7 @@ describe('Metadata storage', () => {
     emitBalance(emitter, '5')
     // Lets the write of the balance begin:
     await wait(0.005)
-    await metadata.clear()
+    await metadata.clear([])
     await settle()
     expect(metadata.state.balance).equals('0')
     expect(await balanceOf(db)).equals('0')

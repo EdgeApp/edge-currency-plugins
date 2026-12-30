@@ -3,6 +3,7 @@ import {
   EdgeBatchWrite,
   EdgeGetTransactionsOptions,
   EdgeLog,
+  EdgeTableKeys,
   EdgeTableRows,
   EdgeTableSpec,
   EdgeTx,
@@ -231,13 +232,15 @@ export const addressPathToPrefix = (path: ChangePath): string =>
  * database/storage mechanism.
  */
 export interface DataLayer {
-  clearAll: () => Promise<void>
+  /**
+   * Empties the wallet. `resetBalance` has to remove the rows it is given and
+   * zero the balance they add up to, in one write.
+   */
+  clearAll: (
+    resetBalance: (addresses: EdgeTableKeys[]) => Promise<void>
+  ) => Promise<void>
   dumpData: () => Promise<DumpDataReturn[]>
 
-  saveUtxo: (utxo: UtxoData) => Promise<void>
-  // remove either all UTXOs if the array is empty, or as selected from an array
-  // of UTXO ids
-  removeUtxos: (utxoIds: string[]) => Promise<void>
   // fetch either all UTXOs if the array is empty or as selected from an array
   // of UTXO ids
   fetchUtxos: (args: FetchUtxosArgs) => Promise<Array<UtxoData | undefined>>
@@ -336,7 +339,8 @@ export async function makeDataLayer(
     outputs: detail.outputs,
     ourIns: detail.ourIns,
     ourOuts: detail.ourOuts,
-    ourAmount: tx.nativeAmounts.get(CHAIN) ?? '0'
+    ourAmount: tx.nativeAmounts.get(CHAIN) ?? '0',
+    memos: tx.memos
   })
 
   /**
@@ -455,6 +459,8 @@ export async function makeDataLayer(
       transaction.confirmations = tx.confirmations
     }
     transaction.blockHeight = tx.blockHeight
+    // Kept even when the detail row is missing:
+    transaction.memos = stored[0]?.memos
     return { tx: transaction, isNew: stored.length === 0 }
   }
 
@@ -552,19 +558,27 @@ export async function makeDataLayer(
   }
 
   const dataLayer: DataLayer = {
-    async clearAll(): Promise<void> {
+    async clearAll(resetBalance): Promise<void> {
       await withLock(async () => {
-        // Four statements, because a batch has no way to say "everything".
         // The addresses go first: a clear that stops part way leaves none of
         // the heights that would keep the history from being fetched again.
-        await db.runSql`DELETE FROM ${db.address}`
+        // The balance goes with them, since nothing would correct it later:
+        const addresses = (await db.findRows('address', {})) as AddressData[]
+        await resetBalance([
+          {
+            table: 'address',
+            keys: addresses.map(address => address.scriptPubkey)
+          }
+        ])
+        addressCounts.clear()
+
+        // One statement each, as a batch has no way to say "everything":
         await db.runSql`DELETE FROM ${db.utxo}`
         // Through the scoped view, so this can only ever reach this wallet:
         await db.runSql`DELETE FROM ${db.tx_chain}`
         await db.runSql`DELETE FROM ${db.txDetail}`
 
         numTransactions = 0
-        addressCounts.clear()
       })
     },
 
@@ -579,15 +593,6 @@ export async function makeDataLayer(
         await dump('txDetail'),
         { databaseName: 'tx_chain', data: (await db.getTxs()).map(dumpTx) }
       ]
-    },
-
-    async saveUtxo(utxo: UtxoData): Promise<void> {
-      await db.putRows([{ table: 'utxo', rows: [utxo] }])
-    },
-
-    async removeUtxos(utxoIds: string[]): Promise<void> {
-      if (utxoIds.length === 0) return
-      await db.removeRows([{ table: 'utxo', keys: utxoIds }])
     },
 
     async fetchUtxos(args): Promise<Array<UtxoData | undefined>> {
