@@ -1,4 +1,3 @@
-import { MemletConfig } from 'memlet'
 import { NativeModules } from 'react-native'
 
 const { EdgeCurrencyPluginsModule } = NativeModules
@@ -8,19 +7,11 @@ export const pluginUri = sourceUri
 export const debugUri = 'http://localhost:8084/edge-currency-plugins.js'
 
 export interface EdgeCurrencyPluginIoOptions {
-  readonly memletConfig?: MemletConfig
+  /** @deprecated This has no effect. */
+  readonly memletConfig?: { maxMemoryUsage?: number }
 }
 
-export interface EdgeCurrencyPluginNativeIo {
-  readonly memletConfig?: MemletConfig
-}
-
-export function makePluginIo(
-  options: EdgeCurrencyPluginIoOptions = {}
-): EdgeCurrencyPluginNativeIo {
-  const { memletConfig } = options
-
-  return {
-    memletConfig
-  }
+/** This plugin needs no native code of its own. */
+export function makePluginIo(_options?: EdgeCurrencyPluginIoOptions): object {
+  return {}
 }
