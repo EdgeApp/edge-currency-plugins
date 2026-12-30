@@ -34,7 +34,8 @@ export interface UtxoTxOtherParams {
     inputs: Input[]
     outputs: Output[]
   }
-  edgeSpendInfo?: EdgeSpendInfo
+  /** The spend request, without the private keys of a sweep */
+  edgeSpendInfo?: Omit<EdgeSpendInfo, 'privateKeys'>
   ourScriptPubkeys: string[]
   replacedTxid?: string
 }
