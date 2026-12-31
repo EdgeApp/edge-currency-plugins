@@ -62,6 +62,7 @@ import {
   asUtxoUserSettings,
   UtxoTxOtherParams
 } from './types'
+import { findUnusableTxids } from './util/conflictingTxs'
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
@@ -368,10 +369,12 @@ export async function makeUtxoEngine(
         freshAddress.segwitAddress ?? freshAddress.publicAddress
 
       // Get all current UTXOs:
+      const unusableTxids = await findUnusableTxids(dataLayer, replacedTx)
       const currentUtxos = filterUndefined(await dataLayer.fetchUtxos({}))
-        // Exclude all UTXOs which are from the replaced tx, because
-        // they wont be valid.
-        .filter(utxo => utxo.txid !== replacedTxid)
+        // Exclude all UTXOs which are from the replaced tx, from any other that
+        // spends its inputs, or from any that spends from those, because they
+        // wont be valid.
+        .filter(utxo => !unusableTxids.has(utxo.txid))
 
       // Combine replaced transaction's inputs as UTXOs with the current UTXO set
       const utxos = [...replacedTxUtxos, ...currentUtxos]

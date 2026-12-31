@@ -405,6 +405,21 @@ describe('overlapping sends', function () {
       keys
     )
 
+  /** Makes a replacement for a send, with a higher fee */
+  const makeReplacement = async (
+    send: EdgeTransaction
+  ): Promise<EdgeTransaction> => {
+    const unsigned = await engine.accelerate?.(send)
+    if (unsigned == null) throw new Error('No replacement')
+    return await engine.signTx(unsigned, keys)
+  }
+
+  const fetchCoin = async (id: string): Promise<UtxoData> => {
+    const [coin] = await dataLayer.fetchUtxos({ utxoIds: [id] })
+    if (coin == null) throw new Error(`The wallet has no coin ${id}`)
+    return coin
+  }
+
   /** The coins a send spends */
   const inputIds = (tx: EdgeTransaction): string[] => {
     const { psbt }: UtxoTxOtherParams = tx.otherParams as UtxoTxOtherParams
@@ -506,6 +521,28 @@ describe('overlapping sends', function () {
     await engine.saveTx(send)
 
     await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+  })
+
+  it('never pays for a replacement with coins it takes away', async function () {
+    const [coin] = makeFunds(100, [1])
+    const [other] = makeFunds(2, [2])
+    await loadWallet([coin, other])
+
+    // The change is too small to double the fee, so another coin is needed.
+    // The only one comes from a send that spends that change:
+    const first = await makeSend(COIN_VALUE - 4000, [coin], 20)
+    await engine.saveTx(first)
+    const change = await fetchCoin(changeOf(first).id)
+    // The picker takes the confirmed coins first:
+    const second = await makeSend(SEND_VALUE, [
+      { coin: { ...change, blockHeight: 1 } },
+      { coin: { ...other.coin, blockHeight: 0 } }
+    ])
+    expect(inputIds(second)).to.have.members([change.id, other.coin.id])
+    await engine.saveTx(second)
+
+    const replacement = await makeReplacement(first)
+    expect(inputIds(replacement)).to.deep.equal([coin.coin.id])
   })
 
   describe('with a server', function () {
