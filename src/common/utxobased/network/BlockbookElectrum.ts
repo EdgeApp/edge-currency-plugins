@@ -250,7 +250,12 @@ export function makeBlockbookElectrum(
         historyError = error
       }
     }
-    if (historyError != null) throw historyError
+    if (historyError != null) {
+      // Not as a refusal, since this server does have the transaction:
+      throw new Error(
+        `cannot get the height of transaction ${txid}: ${String(historyError)}`
+      )
+    }
 
     // The engine reads a fetched transaction's hex, height, outpoints, and
     // outputs. It keeps the date, fee, and input amounts it already stored,

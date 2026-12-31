@@ -16,6 +16,7 @@ import {
 import { makeBlockbookElectrum } from '../../../../src/common/utxobased/network/BlockbookElectrum'
 import Deferred from '../../../../src/common/utxobased/network/Deferred'
 import { pingMessage } from '../../../../src/common/utxobased/network/electrumApi'
+import { ServerRefusalError } from '../../../../src/common/utxobased/network/ServerRefusalError'
 import {
   WsTask,
   WsTaskAsyncGenerator
@@ -275,7 +276,9 @@ describe('BlockbookElectrum with a dummy Electrum server', function () {
     }
 
     expect(error).to.be.instanceOf(Error)
-    expect((error as Error).message).to.equal('history too large')
+    expect((error as Error).message).to.include('history too large')
+    // The server has the transaction, so the engine must ask again:
+    expect(error).to.not.be.instanceOf(ServerRefusalError)
   })
 
   it('counts the mempool transactions in an address history', async () => {
@@ -306,7 +309,7 @@ describe('BlockbookElectrum with a dummy Electrum server', function () {
       error = e
     }
 
-    expect(error).to.be.instanceOf(Error)
+    expect(error).to.be.instanceOf(ServerRefusalError)
     expect((error as Error).message).to.equal('missing transaction')
   })
 

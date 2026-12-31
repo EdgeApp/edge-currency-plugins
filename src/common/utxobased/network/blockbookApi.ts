@@ -11,6 +11,8 @@ import {
   uncleaner
 } from 'cleaners'
 
+import { ServerRefusalError } from './ServerRefusalError'
+
 /**
  * Websocket Task
  */
@@ -143,7 +145,9 @@ export const asBlockbookResponse = <T>(asT: Cleaner<T>): Cleaner<T> => raw => {
   const errResponse = asMaybe(asBlockbookErrorResponse)(raw)
 
   if (errResponse != null)
-    throw new Error(`Blockbook Error: ${errResponse.error.message}`)
+    throw new ServerRefusalError(
+      `Blockbook Error: ${errResponse.error.message}`
+    )
 
   return asT(raw)
 }

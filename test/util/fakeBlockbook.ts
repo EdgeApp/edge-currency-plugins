@@ -4,7 +4,7 @@ import WS from 'ws'
 export interface FakeBlockbookRequest {
   id: string
   method: string
-  params: { descriptor?: string; txid?: string }
+  params: { descriptor?: string; page?: number; txid?: string }
 }
 
 export interface FakeBlockbook {
@@ -15,7 +15,7 @@ export interface FakeBlockbook {
   connections: () => number
   /**
    * Replaces the answer to a request. Return `undefined` for the usual
-   * answer, which is an address with no history.
+   * answer, which is an address with no history. An `Error` refuses the request.
    */
   answer?: (request: FakeBlockbookRequest, reply: Reply) => unknown
   close: () => Promise<void>
@@ -94,7 +94,10 @@ export const makeFakeBlockbook = async (): Promise<FakeBlockbook> => {
       const request: FakeBlockbookRequest = JSON.parse(message.toString())
       out.requests.push(request)
       const reply: Reply = data => {
-        socket.send(JSON.stringify({ id: request.id, data }))
+        // A real server puts its error inside the data:
+        const answer =
+          data instanceof Error ? { error: { message: data.message } } : data
+        socket.send(JSON.stringify({ id: request.id, data: answer }))
       }
       const data = out.answer?.(request, reply) ?? usualAnswer(request)
       if (data !== NO_ANSWER) reply(data)
