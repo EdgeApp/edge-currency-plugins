@@ -9,6 +9,12 @@ describe('sanitizeServerUri', function () {
     ['wss://user:hunter2@custom.test/ws', 'wss://custom.test'],
     // A password can hold the separator itself:
     ['wss://user:hunt@er2@custom.test/ws', 'wss://custom.test'],
+    // Or a character that would end the host, which reads like a path:
+    ['wss://user:hunt/er2@custom.test:50002/x', 'wss://(hidden)'],
+    ['wss://user:hunt?er2@custom.test', 'wss://(hidden)'],
+    ['wss://user:hunt#er2@custom.test', 'wss://(hidden)'],
+    ['user:hunt/er2@custom.test', '(hidden)'],
+    ['wss://custom.test/hunter2@sesame', 'wss://(hidden)'],
     // Some providers put the key in the path:
     ['https://custom.test/v2/sesame/ws', 'https://custom.test'],
     ['wss://custom.test?token=sesame', 'wss://custom.test'],
