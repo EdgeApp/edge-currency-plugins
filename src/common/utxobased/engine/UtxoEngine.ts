@@ -64,6 +64,7 @@ import {
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
 import {
   findReplacedTxs,
+  getDroppedUtxos,
   getReleasedInputs,
   getReplacedUtxos,
   listScriptPubkeys
@@ -926,8 +927,11 @@ export async function makeUtxoEngine(
         const replacedTxid: string | undefined =
           edgeTx.otherParams?.replacedTxid
         let replacedTxs: TransactionData[] = []
-        let isTooLate = false
-        const reportTx = async (tx: TransactionData): Promise<void> => {
+        let isDropped = false
+        const reportTx = async (txid: string): Promise<void> => {
+          // Read back, since the core stores the notes in a report:
+          const [tx] = await dataLayer.fetchTransactions({ txId: txid })
+          if (tx == null) return
           const transaction = await toEdgeTransaction({
             dataLayer,
             pluginInfo,
@@ -957,20 +961,22 @@ export async function makeUtxoEngine(
             replacedTxid == null
               ? []
               : await dataLayer.fetchTransactions({ txId: replacedTxid })
-          // The replacement came too late if the other one is in a block. It
-          // cannot confirm, so it changes no coins:
-          isTooLate =
-            replacedTx != null &&
-            replacedTx.blockHeight > 0 &&
-            tx.blockHeight <= 0
-          if (isTooLate) tx.blockHeight = -1
+          // The send cannot confirm if the one it replaces is in a block, or if
+          // it spends a coin of a dropped transaction. Then it creates no
+          // coins, and leaves those it would spend alone:
+          const parentTxids = new Set(tx.inputs.map(input => input.txId))
+          isDropped =
+            tx.blockHeight <= 0 &&
+            ((replacedTx != null && replacedTx.blockHeight > 0) ||
+              (await dataLayer.fetchDroppedTxids([...parentTxids])).length > 0)
+          if (isDropped) tx.blockHeight = -1
 
-          const ownUtxos = isTooLate
-            ? []
+          const ownUtxos = isDropped
+            ? await getDroppedUtxos(dataLayer, tx)
             : await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
           // Saving the same replacement again must not free coins that a later
           // send has spent, so this is only for one still pending:
-          if (replacedTx?.blockHeight === 0) {
+          if (!isDropped && replacedTx?.blockHeight === 0) {
             const replaced = await findReplacedTxs(dataLayer, replacedTx)
             replacedTxs = replaced.replacedTxs
             ownUtxos.push(...(await getReplacedUtxos(dataLayer, replaced, tx)))
@@ -991,21 +997,20 @@ export async function makeUtxoEngine(
           })
           return {
             utxos: ownUtxos,
-            droppedTxids,
+            droppedTxids: isDropped ? [tx.txid] : droppedTxids,
             scriptPubkeys: listScriptPubkeys([tx, ...replacedTxs])
           }
         })
 
-        if (isTooLate) await reportTx(tx)
+        // A server can know better than the wallet:
+        if (isDropped) {
+          await reportTx(tx.txid)
+          await engineProcessor.queryUtxos(listScriptPubkeys([tx]))
+        }
 
         // Tell the core about the transactions that this one replaces.
         if (replacedTxs.length > 0) {
-          for (const { txid } of replacedTxs) {
-            const [droppedTx] = await dataLayer.fetchTransactions({
-              txId: txid
-            })
-            if (droppedTx != null) await reportTx(droppedTx)
-          }
+          for (const { txid } of replacedTxs) await reportTx(txid)
           // A server's answer can have removed the freed coins already, and no
           // server reports a change to an address the replacement leaves out:
           await engineProcessor.queryUtxos(

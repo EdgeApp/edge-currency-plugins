@@ -333,6 +333,8 @@ export interface DataLayer {
    */
   updateUtxos: (args: { remove: string[]; save: UtxoData[] }) => Promise<void>
   numTransactions: () => number
+  /** Which of these transactions are stored as dropped. */
+  fetchDroppedTxids: (txids: string[]) => Promise<string[]>
   removeTransaction: (txId: string) => Promise<void>
   fetchTransactions: (
     args: FetchTransactionArgs
@@ -738,6 +740,12 @@ export async function makeDataLayer(
 
     numTransactions(): number {
       return numTransactions
+    },
+
+    async fetchDroppedTxids(txids: string[]): Promise<string[]> {
+      if (txids.length === 0) return []
+      const txs = await db.getTxs({ txids })
+      return txs.filter(tx => tx.blockHeight === -1).map(tx => tx.txid)
     },
 
     async removeTransaction(_txId: string): Promise<void> {

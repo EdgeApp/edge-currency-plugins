@@ -22,6 +22,20 @@ export const listScriptPubkeys = (txs: TransactionData[]): string[] => {
   return [...out]
 }
 
+/**
+ * The stored coins that a transaction created, for one that cannot confirm. The
+ * caller holds the UTXO lock until they are stored as returned.
+ */
+export const getDroppedUtxos = async (
+  dataLayer: DataLayer,
+  tx: TransactionData
+): Promise<UtxoData[]> => {
+  const utxos = await dataLayer.fetchUtxos({
+    utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
+  })
+  return filterUndefined(utxos).map(utxo => ({ ...utxo, spent: true }))
+}
+
 /** Finds what a replacement of this send ends. */
 export const findReplacedTxs = async (
   dataLayer: DataLayer,

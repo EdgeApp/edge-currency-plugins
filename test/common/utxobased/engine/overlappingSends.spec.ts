@@ -196,8 +196,8 @@ describe('overlapping sends', function () {
   let txDatabase: EdgeTxDatabase
   let dataLayer: DataLayer
   let synced = false
-  // The last height the engine reported for each transaction:
-  const reports = new Map<string, number>()
+  // The last report the engine made of each transaction:
+  const reports = new Map<string, EdgeTransaction>()
 
   before(async function () {
     server = await makeFakeBlockbook()
@@ -324,7 +324,7 @@ describe('overlapping sends', function () {
           },
           onTransactions(events) {
             for (const { transaction } of events) {
-              reports.set(transaction.txid, transaction.blockHeight)
+              reports.set(transaction.txid, transaction)
             }
           }
         },
@@ -621,7 +621,7 @@ describe('overlapping sends', function () {
 
     for (const { txid } of [first, second, third]) {
       expect(await storedHeight(txid)).to.equal(-1)
-      expect(reports.get(txid)).to.equal(-1)
+      expect(reports.get(txid)?.blockHeight).to.equal(-1)
     }
     const [kept] = await dataLayer.fetchTransactions({ txId: second.txid })
     expect(kept?.memos?.map(memo => memo.value)).to.deep.equal(['rent'])
@@ -634,6 +634,26 @@ describe('overlapping sends', function () {
     await engine.saveTx(replacement)
     expect(await storedHeight(later.txid)).to.equal(0)
     await expectWallet([changeOf(later), changeOf(replacement)])
+  })
+
+  it('drops a send whose parent was replaced before it was saved', async function () {
+    const funds = makeCoins(3)
+    await loadWallet(funds)
+    const send = await makeSend(SEND_VALUE, [funds[0]])
+    await engine.saveTx(send)
+    // This needs the change and another coin:
+    const child = await makeSend(1.2 * COIN_VALUE, [
+      { coin: await fetchCoin(changeOf(send).id) },
+      funds[1]
+    ])
+    expect(inputIds(child).length).to.equal(2)
+    const replacement = await makeReplacement(send)
+    await engine.saveTx(replacement)
+
+    await engine.saveTx(child)
+    expect(await storedHeight(child.txid)).to.equal(-1)
+    expect(reports.get(child.txid)?.blockHeight).to.equal(-1)
+    await expectWallet([...funds.slice(1).map(fundCoin), changeOf(replacement)])
   })
 
   it('drops a replaced send in the write that saves its replacement', async function () {
@@ -1065,12 +1085,12 @@ describe('overlapping sends', function () {
       )
     })
 
-    it('drops a replacement when the send it replaces has confirmed', async function () {
-      const funds = makeCoins(3)
-      const state = await syncWallet(funds)
-      const send = await makeSend(SEND_VALUE, [funds[0]])
-      await engine.saveTx(send)
-      const replacement = await makeReplacement(send)
+    /** Confirms the first coin's send, as the server knows it. */
+    const confirmFirst = async (
+      state: ServerState,
+      funds: Fund[],
+      send: EdgeTransaction
+    ): Promise<void> => {
       const { address } = walletTools.getAddress(receivePath(0))
       state.coins.set(address, funds.slice(1))
       confirmSend(state, send)
@@ -1078,12 +1098,86 @@ describe('overlapping sends', function () {
         'the confirmation',
         async () => (await storedHeight(send.txid)) === 800001
       )
+    }
 
-      await engine.saveTx(replacement)
+    it('drops a replacement when the send it replaces has confirmed', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      await confirmFirst(state, funds, send)
+
+      const memos: EdgeMemo[] = [{ type: 'text', value: 'rent' }]
+      await engine.saveTx({ ...replacement, memos })
       expect(await storedHeight(send.txid)).to.equal(800001)
       expect(await storedHeight(replacement.txid)).to.equal(-1)
-      expect(reports.get(replacement.txid)).to.equal(-1)
+      const report = reports.get(replacement.txid)
+      expect(report?.blockHeight).to.equal(-1)
+      expect(report?.memos.map(memo => memo.value)).to.deep.equal(['rent'])
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
+    it('takes back the change of a replacement that came too late', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const replacement = await makeReplacement(send)
+
+      // The server lists the change of the replacement before it is saved:
+      const change = changeOf(replacement)
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      const listed = {
+        ...sent,
+        id: change.id,
+        txid: replacement.txid,
+        vout: Number(change.id.split('_')[1]),
+        value: String(change.value)
+      }
+      const tx = wireTx(state.txs[0], 0)
+      state.coins.set(address, [{ coin: listed }])
+      notify(state, 'subscribeAddresses', { address, tx })
+      await wakeEngine(state)
+      await waitFor('the change', async () =>
+        (await spendableCoins()).includes(change.id)
+      )
+
+      // The send it replaces confirms instead:
+      await confirmFirst(state, funds, send)
+      state.coins.set(address, [{ coin: sent }])
+      await engine.saveTx(replacement)
+      expect(await spendableCoins()).to.not.include(change.id)
+
+      // The wallet asks about that address again, unprompted:
+      await wakeEngine(state)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
+    it('keeps a late replacement dropped when an older answer lists it', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      await confirmFirst(state, funds, send)
+
+      // The server was asked while it still listed the replacement:
+      const { address } = walletTools.getAddress(receivePath(1))
+      const tx = fromEdgeTransaction(replacement)
+      state.minedHeight = 0
+      state.history.set(address, [tx])
+      const held = holdAnswer('getAccountInfo', address)
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
+      await held.reached
+      await engine.saveTx(replacement)
+      held.release()
+      await wakeEngine(state)
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
     })
 
     it('applies the newest of two answers that arrive during a save', async function () {
