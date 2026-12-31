@@ -30,6 +30,7 @@ import {
   TransactionData,
   UtxoData
 } from '../db/types'
+import { makeUtxoId, NO_TXID } from '../db/util/utxoId'
 import { getSupportedFormats, SafeWalletInfo } from '../keymanager/cleaners'
 import {
   BIP43PurposeTypeEnum,
@@ -1424,14 +1425,16 @@ async function* processCheckTransactionConfirmation(
     // to its height:
     await withLock(common.utxoLock, async () => {
       const utxos = await common.dataLayer.fetchUtxos({
-        utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
+        utxoIds: tx.outputs.map(output => makeUtxoId(tx.txid, output.n))
       })
       const save: UtxoData[] = []
       for (const utxo of utxos) {
         if (utxo != null) save.push({ ...utxo, blockHeight: tx.blockHeight })
       }
       await common.dataLayer.updateUtxos({
-        remove: tx.inputs.map(input => `${input.txId}_${input.outputIndex}`),
+        remove: tx.inputs.map(input =>
+          makeUtxoId(input.txId, input.outputIndex)
+        ),
         save
       })
     })
@@ -1725,7 +1728,7 @@ const processTransactionResponse = (
         outputIndex: 0xffffffff,
         scriptPubkey: '', // Maybe there's a bogus scriptPubkey we can use here?
         sequence: vin.sequence,
-        txId: '0000000000000000000000000000000000000000000000000000000000000000'
+        txId: NO_TXID
       }
     }
 
@@ -1753,9 +1756,7 @@ const processTransactionResponse = (
     // If we're to ever support private transaction spends, then this wouldn't
     // be safe to assume as "our own input" because it wouldn't remove the UTXO
     // from the DataLayer properly.
-    const txId =
-      vin.txid ??
-      '0000000000000000000000000000000000000000000000000000000000000000'
+    const txId = vin.txid ?? NO_TXID
 
     return {
       txId,
@@ -1826,7 +1827,7 @@ async function* processAddressForUtxos(
     if (utxos.length === 0) return true
 
     for (const utxo of utxos) {
-      const utxoId = `${utxo.txid}_${utxo.vout}`
+      const utxoId = makeUtxoId(utxo.txid, utxo.vout)
       blockbookUtxoCache[utxoId] = {
         blockbookUtxo: utxo,
         processing: false,
@@ -1983,7 +1984,10 @@ async function* processBlockbookUtxo(
   // Function to call once we are finished
   const done = (): void => {
     const utxoData: UtxoData = {
-      id: `${cacheItem.blockbookUtxo.txid}_${cacheItem.blockbookUtxo.vout}`,
+      id: makeUtxoId(
+        cacheItem.blockbookUtxo.txid,
+        cacheItem.blockbookUtxo.vout
+      ),
       txid: cacheItem.blockbookUtxo.txid,
       vout: cacheItem.blockbookUtxo.vout,
       value: cacheItem.blockbookUtxo.value,
@@ -2030,7 +2034,7 @@ async function* processBlockbookUtxo(
             requeue: () => {
               // The server can have answered for this address again since:
               if (!isCurrentAnswer(dataLayerUtxoCache, cacheItem)) return
-              blockbookUtxoCache[`${txid}_${vout}`] = {
+              blockbookUtxoCache[makeUtxoId(txid, vout)] = {
                 ...cacheItem,
                 processing: false
               }

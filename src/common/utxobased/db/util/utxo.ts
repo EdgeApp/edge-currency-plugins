@@ -5,6 +5,7 @@ import {
 } from '../../keymanager/keymanager'
 import { DataLayer } from '../DataLayer'
 import { TransactionData, UtxoData } from '../types'
+import { makeUtxoId } from './utxoId'
 
 export const utxoFromTransactionDataInput = async (
   dataLayer: DataLayer,
@@ -53,7 +54,7 @@ export const utxoFromTransactionDataInput = async (
   const { script, scriptType } = await getScripts()
 
   return {
-    id: `${input.txId}_${input.outputIndex}`,
+    id: makeUtxoId(input.txId, input.outputIndex),
     txid: input.txId,
     vout: input.outputIndex,
     value: input.amount,
