@@ -1012,7 +1012,7 @@ describe('DataLayer atomic writes', () => {
       known: { memos: [{ type: 'text' as const, value: 'rent' }] }
     })
 
-    // The core leaves such a transaction out of its queries:
+    // Nothing here may depend on the core's own queries:
     txDatabase.getTxs = async () => []
     const [fetched] = await dataLayer.fetchTransactions({ txId: 'tx1' })
     expect(fetched?.ourAmount).eql('-600')
@@ -1032,6 +1032,40 @@ describe('DataLayer atomic writes', () => {
     const [edgeTx] = await txDatabase.getTxs({ txids: ['tx1'] })
     expect(edgeTx.isSend).eql(true)
     expect(edgeTx.nativeAmounts.get(null)).eql('-600')
+  })
+
+  it('replaces a stored transaction that cannot be read', async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+    const { runSql } = txDatabase
+    const errors: unknown[] = []
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: Object.assign(() => {}, testLog, {
+        error: (...args: unknown[]) => errors.push(args[0])
+      }),
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    const tx = (blockHeight: number): TransactionData => ({
+      ...makeTx('tx1'),
+      blockHeight,
+      inputs: [{ ...input1, amount: '1000' }],
+      outputs: [{ ...output1, amount: '400' }]
+    })
+    const scriptPubkeys = ['pubkeyin1', 'pubkeyout1']
+    await dataLayer.saveTransaction({ tx: tx(0), scriptPubkeys })
+
+    txDatabase.runSql = async () => [{ doc: '{"txid":"tx1"}' }] as any[]
+    const [unread] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(unread).eql(undefined)
+    expect(errors).eql(['DataLayer: cannot read stored transaction tx1:'])
+    await dataLayer.saveTransaction({ tx: tx(7), scriptPubkeys })
+
+    txDatabase.runSql = runSql
+    const [saved] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(saved?.blockHeight).eql(7)
+    expect(saved?.ourAmount).eql('-600')
   })
 
   it("keeps the chain's date when the metadata has an earlier one", async () => {
