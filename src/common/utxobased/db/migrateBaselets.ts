@@ -30,6 +30,8 @@ import { UtxoWalletTools } from '../engine/UtxoWalletTools'
 import {
   addressPathToPrefix,
   makeEdgeTx,
+  MAX_TX_DATE,
+  MIN_TX_DATE,
   splitTransactionRows,
   TxDetail,
   WALLET_META_KEY
@@ -440,7 +442,7 @@ const asStorableTransaction: Cleaner<TransactionData> = raw => {
   const tx = asTransactionData(raw)
   asSignedIntegerString(tx.fees)
   asSignedIntegerString(tx.ourAmount)
-  if (isNaN(new Date(tx.date * 1000).valueOf())) {
+  if (!(tx.date >= MIN_TX_DATE && tx.date <= MAX_TX_DATE)) {
     throw new TypeError(`Expected a timestamp, got ${tx.date}`)
   }
   for (const out of tx.ourOuts) {
