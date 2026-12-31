@@ -13,6 +13,7 @@
 - fixed: A wallet that pauses during its sync no longer reports that sync as complete
 - fixed: Speeding up a send no longer counts the change of the send it replaces, and frees the coins that only the replaced send spent
 - fixed: Speeding up a send also drops every later send that spends from it, and never spends the coins of one
+- fixed: A server's answer from before a send no longer brings back the coins it spent, or a send that it replaced
 - fixed: A send that confirms before it is saved keeps its block height, and a fee bump saved after that no longer marks it as dropped
 - fixed: When a transaction confirms, any unconfirmed one that spends the same coins is dropped, such as a fee bump that lost to its original
 - changed: The engine holds the keys of a sweep itself until the sweep is saved
