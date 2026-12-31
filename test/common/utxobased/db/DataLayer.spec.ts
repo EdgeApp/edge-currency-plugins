@@ -1058,7 +1058,8 @@ describe('DataLayer atomic writes', () => {
     const scriptPubkeys = ['pubkeyin1', 'pubkeyout1']
     await dataLayer.saveTransaction({ tx: tx(0), scriptPubkeys })
 
-    txDatabase.runSql = async () => [{ doc: '{"txid":"tx1"}' }] as any[]
+    txDatabase.runSql = async () =>
+      [{ txid: 'tx1', doc: '{"txid":"tx1"}' }] as any[]
     const [unread] = await dataLayer.fetchTransactions({ txId: 'tx1' })
     expect(unread).eql(undefined)
     expect(errors).eql(['DataLayer: cannot read stored transaction tx1:'])

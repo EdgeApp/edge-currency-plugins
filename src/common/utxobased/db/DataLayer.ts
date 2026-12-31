@@ -52,9 +52,21 @@ interface SaveTransactionArgs {
   known?: KnownTxFields
 }
 
+/** A range of block heights, with both ends in it */
+export interface BlockRange {
+  max: number
+  min: number
+}
+
 interface FetchTransactionArgs {
   blockHeight?: number
   blockHeightMax?: number
+  /** Those in any of these ranges, which must not overlap */
+  blockRanges?: BlockRange[]
+  /** Leaves these out of the ranges, without reading their details */
+  exceptTxids?: string[]
+  /** The confirmed ones this many blocks below the newest, or higher */
+  newestBlocks?: number
   txId?: string
   options?: EdgeGetTransactionsOptions & {
     endDate?: Date
@@ -181,6 +193,11 @@ const asChainDocument = asJSON(
     nativeAmounts: asObject(asString)
   })
 )
+
+interface ChainRow {
+  txid: string
+  doc: string
+}
 
 /**
  * What a caller knows about a transaction beyond its chain data. A field left
@@ -441,18 +458,48 @@ export async function makeDataLayer(
   const readChainTx = async (
     txid: string
   ): Promise<StoredTxFields | undefined> => {
-    const [row] = await db.runSql<{ doc: string }>`
-      SELECT json(doc) AS doc FROM ${db.tx_chain} WHERE txid = ${txid}`
-    if (row == null) return undefined
-    try {
-      const { nativeAmounts, ...rest } = asChainDocument(row.doc)
-      return {
-        ...rest,
-        nativeAmounts: new Map([[CHAIN, nativeAmounts[''] ?? '0']])
+    const rows = await db.runSql<ChainRow>`
+      SELECT txid, json(doc) AS doc FROM ${db.tx_chain} WHERE txid = ${txid}`
+    return parseChainRows(rows)[0]
+  }
+
+  /**
+   * Reads the transactions in some ranges of heights, newest first.
+   *
+   * Only this table has an index by height. The core's `getTxs` would go
+   * through the wallet's whole history each time. The join looks up each range
+   * in that index, and the lists are one value each, however long they are.
+   */
+  const readChainTxsByHeight = async (
+    ranges: BlockRange[],
+    exceptTxids: string[] = []
+  ): Promise<StoredTxFields[]> =>
+    parseChainRows(
+      await db.runSql<ChainRow>`
+        SELECT chain.txid, json(chain.doc) AS doc
+          FROM json_each(${JSON.stringify(ranges)}) AS range
+         CROSS JOIN ${db.tx_chain} AS chain
+         WHERE chain.block_height BETWEEN range.value ->> '$.min'
+                                      AND range.value ->> '$.max'
+           AND chain.txid NOT IN (
+                 SELECT value FROM json_each(${JSON.stringify(exceptTxids)}))
+         ORDER BY chain.block_height DESC`
+    )
+
+  const parseChainRows = (rows: ChainRow[]): StoredTxFields[] => {
+    const out: StoredTxFields[] = []
+    for (const { doc, txid } of rows) {
+      try {
+        const { nativeAmounts, ...rest } = asChainDocument(doc)
+        out.push({
+          ...rest,
+          nativeAmounts: new Map([[CHAIN, nativeAmounts[''] ?? '0']])
+        })
+      } catch (error: unknown) {
+        log.error(`DataLayer: cannot read stored transaction ${txid}:`, error)
       }
-    } catch (error: unknown) {
-      log.error(`DataLayer: cannot read stored transaction ${txid}:`, error)
     }
+    return out
   }
 
   const fetchOneTransaction = async (
@@ -730,23 +777,43 @@ export async function makeDataLayer(
     async fetchTransactions(
       args: FetchTransactionArgs
     ): Promise<Array<TransactionData | undefined>> {
-      const { blockHeightMax, txId, options } = args
-      let { blockHeight } = args
+      const {
+        blockHeight,
+        blockRanges,
+        exceptTxids,
+        newestBlocks,
+        options,
+        txId
+      } = args
+      // A `blockHeight` with no maximum means that height exactly:
+      const { blockHeightMax = blockHeight } = args
       const out: Array<TransactionData | undefined> = []
 
       if (txId != null) {
         out.push(await fetchOneTransaction(txId))
       }
 
-      if (blockHeightMax != null && blockHeight == null) blockHeight = 0
-      if (blockHeight != null) {
-        // A `blockHeight` with no maximum means that height exactly:
-        const txs = await db.getTxs({
-          minBlockHeight: blockHeight,
-          maxBlockHeight: blockHeightMax ?? blockHeight,
-          sort: { field: 'blockHeight', direction: 'desc' }
-        })
+      if (blockHeightMax != null) {
+        const txs = await readChainTxsByHeight([
+          { max: blockHeightMax, min: blockHeight ?? 0 }
+        ])
         out.push(...(await joinTransactions(txs)))
+      }
+
+      if (blockRanges != null) {
+        const txs = await readChainTxsByHeight(blockRanges, exceptTxids)
+        out.push(...(await joinTransactions(txs)))
+      }
+
+      if (newestBlocks != null) {
+        const [newest] = await db.runSql<{ height: number }>`
+          SELECT block_height AS height FROM ${db.tx_chain}
+           WHERE block_height > 0 ORDER BY block_height DESC LIMIT 1`
+        if (newest != null) {
+          const min = Math.max(1, newest.height - newestBlocks)
+          const txs = await readChainTxsByHeight([{ max: newest.height, min }])
+          out.push(...(await joinTransactions(txs)))
+        }
       }
 
       if (options != null) {
