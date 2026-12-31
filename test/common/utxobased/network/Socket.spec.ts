@@ -1,7 +1,9 @@
 import { expect } from 'chai'
 import { asNumber, asObject, asString } from 'cleaners'
 
+import { transactionMessage } from '../../../../src/common/utxobased/network/blockbookApi'
 import Deferred from '../../../../src/common/utxobased/network/Deferred'
+import { ServerRefusalError } from '../../../../src/common/utxobased/network/ServerRefusalError'
 import {
   makeSocket,
   WsTask
@@ -66,6 +68,37 @@ describe('Socket', function () {
     expect(text).to.include('ws://127.0.0.1')
     expect(text).to.not.include('hunter2')
     expect(text).to.not.include('sesame')
+  })
+
+  it('logs no error when a server refuses a request', async function () {
+    server.answer = () => new Error('Transaction not found')
+    const { log, lines } = makeRecordingLog()
+    const failures: unknown[] = []
+    const socket = makeSocket(server.uri, {
+      emitter: new SocketEmitter(),
+      healthCheck: async () => undefined,
+      initOptions: {},
+      log,
+      taskGeneratorFn: async function* () {
+        if (failures.length > 0) return false
+        try {
+          yield { ...transactionMessage('txid') }
+        } catch (error: unknown) {
+          failures.push(error)
+        }
+        return true
+      },
+      wakeUpMs: 20,
+      walletId: 'wallet'
+    })
+    await socket.connect()
+    for (let i = 0; i < 200 && failures.length === 0; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    socket.disconnect()
+    server.answer = undefined
+    expect(failures[0]).to.be.instanceOf(ServerRefusalError)
+    expect(lines.filter(line => line.level === 'error')).to.deep.equal([])
   })
 
   it('logs an answer it cannot handle without its contents', async function () {

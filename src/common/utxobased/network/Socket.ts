@@ -18,6 +18,7 @@ import { removeItem } from '../../plugin/utils'
 import { UtxoInitOptions } from '../engine/types'
 import Deferred from './Deferred'
 import { setupWS } from './nodejsWS'
+import { ServerRefusalError } from './ServerRefusalError'
 import { SocketEmitter, SocketEvent } from './SocketEmitter'
 import { pushUpdate, removeIdFromQueue } from './socketQueue'
 import { InnerSocket, InnerSocketCallbacks, ReadyState } from './types'
@@ -372,7 +373,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
               if (error != null) {
                 const errorMessage =
                   'message' in error ? error.message : error.connected
-                throw new Error(errorMessage)
+                throw new ServerRefusalError(errorMessage)
               }
               let nextValue
               if (request.task.cleaner != null) {
@@ -385,10 +386,15 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
                 request.generator.next(nextValue)
               )
             } catch (error) {
-              log.error(
-                `${safeUri} cannot handle the answer to ${request.task.method}:`,
-                error
-              )
+              if (error instanceof ServerRefusalError) {
+                // The task knows if it is a failure, and reports it if so:
+                log(`${safeUri} refused ${request.task.method}:`, error)
+              } else {
+                log.error(
+                  `${safeUri} cannot handle the answer to ${request.task.method}:`,
+                  error
+                )
+              }
               submitNextTask(request.generator, request.generator.throw(error))
             }
             continue

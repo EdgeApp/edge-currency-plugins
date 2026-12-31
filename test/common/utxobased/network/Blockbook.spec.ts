@@ -99,7 +99,10 @@ describe('Blockbook notifications tests with dummy server', function () {
       const data = JSON.parse(event.data)
       if (data.method === 'getInfo') {
         websocketClient.send(
-          JSON.stringify({ id: data.id, error: { message: 'boom' } })
+          JSON.stringify({
+            id: data.id,
+            data: { error: { message: 'boom' } }
+          })
         )
       }
     }
@@ -112,7 +115,7 @@ describe('Blockbook notifications tests with dummy server', function () {
     }
 
     expect(error).to.be.instanceOf(Error)
-    expect((error as Error).message).to.equal('boom')
+    expect((error as Error).message).to.equal('Blockbook Error: boom')
   })
 
   it('Test Blockbook watch address and watch block events', async () => {
