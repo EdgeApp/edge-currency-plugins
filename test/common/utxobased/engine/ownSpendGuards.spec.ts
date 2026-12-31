@@ -3,14 +3,7 @@ import { payments, script as bitcoinScript, Transaction } from 'altcoin-js'
 import { expect } from 'chai'
 import { Disklet, makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
-import {
-  EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyPlugin,
-  EdgeLog,
-  EdgeTransaction,
-  JsonObject
-} from 'edge-core-js/types'
+import { EdgeLog, EdgeTransaction, JsonObject } from 'edge-core-js/types'
 
 import { AddressPath } from '../../../../src/common/plugin/types'
 import {
@@ -35,14 +28,10 @@ import {
   signTx,
   xprivToPrivateKey
 } from '../../../../src/common/utxobased/keymanager/keymanager'
-import edgeCorePlugins from '../../../../src/index'
-import { noOp, testLog } from '../../../util/testLog'
-import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
+import { FakeWallet, makeFakeWallet, WALLET_ID } from '../../../util/fakeWallet'
+import { noOp } from '../../../util/testLog'
 
 const ECPair = ECPairFactory(secp256k1)
-
-const WALLET_TYPE = 'wallet:bitcoin'
-const WALLET_ID = '!'
 
 // An address this wallet does not control; the recipient of the spends below.
 const RECIPIENT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
@@ -77,22 +66,6 @@ const FLUSH_WAIT_MS = 500
 
 const snooze = async (ms: number): Promise<void> =>
   await new Promise(resolve => setTimeout(resolve, ms))
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 /** The stored record a sync would build from a reported transaction */
 const recordFromHex = (
@@ -146,8 +119,7 @@ const edgeTxFor = (record: TransactionData): EdgeTransaction => ({
 describe('own-spend guards in the engine', function () {
   this.timeout(20000)
 
-  let plugin: EdgeCurrencyPlugin
-  let keys: JsonObject
+  let wallet: FakeWallet
   let walletTools: UtxoWalletTools
   let privateKey: string
   let secondPrivateKey: string
@@ -156,28 +128,8 @@ describe('own-spend guards in the engine', function () {
   let recipientScript: string
 
   before(async function () {
-    const factory = edgeCorePlugins.bitcoin
-    if (typeof factory !== 'function') {
-      throw new Error('Missing the bitcoin plugin factory')
-    }
-    const corePlugin = factory({
-      initOptions: {},
-      io: makeFakeIo(),
-      log: testLog,
-      infoPayload: {},
-      nativeIo: makeFakeNativeIo(),
-      pluginDisklet: makeMemoryDisklet()
-    })
-    // The plugin factory returns the generic core plugin type:
-    plugin = corePlugin as EdgeCurrencyPlugin
-    const tools = await plugin.makeCurrencyTools()
-    const privateKeys = await tools.createPrivateKey(WALLET_TYPE)
-    const publicKeys = await tools.derivePublicKey({
-      type: WALLET_TYPE,
-      keys: privateKeys,
-      id: WALLET_ID
-    })
-    keys = { ...privateKeys, ...publicKeys }
+    wallet = await makeFakeWallet()
+    const { privateKeys, publicKeys } = wallet
 
     walletTools = makeUtxoWalletTools({
       pluginInfo: bitcoin,
@@ -211,27 +163,10 @@ describe('own-spend guards in the engine', function () {
     ).to.equal(walletTools.getPubkey(RECEIVE_PATH))
   })
 
-  const makeEngine = async (
-    walletLocalDisklet: Disklet,
-    log: EdgeLog = testLog
-  ): Promise<EdgeCurrencyEngine> =>
-    await plugin.makeCurrencyEngine(
-      { type: WALLET_TYPE, keys, id: WALLET_ID },
-      {
-        callbacks,
-        log,
-        walletLocalDisklet,
-        walletLocalEncryptedDisklet: walletLocalDisklet,
-        customTokens: {},
-        enabledTokenIds: [],
-        userSettings: {}
-      }
-    )
-
   /** A wallet disk whose engine has derived its first addresses */
   const makeWalletDisklet = async (): Promise<Disklet> => {
     const disklet = makeMemoryDisklet()
-    const engine = await makeEngine(disklet)
+    const engine = await wallet.makeEngine(disklet)
     // The same initialization the core triggers when it loads a wallet:
     await engine.addGapLimitAddresses([])
     await snooze(FLUSH_WAIT_MS)
@@ -399,7 +334,7 @@ describe('own-spend guards in the engine', function () {
           warnings.push(message)
         }
       })
-      const engine = await makeEngine(disklet, log)
+      const engine = await wallet.makeEngine(disklet, log)
       if (engine.accelerate == null) throw new Error('accelerate is missing')
       const replacement = await engine.accelerate(edgeTxFor(record))
       return { replacement, warnings }

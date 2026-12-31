@@ -23,6 +23,7 @@ import {
   ServerStates
 } from '../../../../src/common/utxobased/engine/ServerStates'
 import { SafeWalletInfo } from '../../../../src/common/utxobased/keymanager/cleaners'
+import { fakeInfo, waitFor } from '../../../util/fakeServer'
 import { makeFakeLog, makeFakePluginInfo } from '../../../utils'
 
 const TXID = 'deadbeef'
@@ -132,19 +133,6 @@ const makeTestServerStates = (
     return false
   })
   return serverStates
-}
-
-const waitFor = async (
-  predicate: () => boolean,
-  timeoutMs = 5000
-): Promise<void> => {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error('waitFor timed out')
-    }
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
 }
 
 describe('ServerStates.broadcastTx', function () {
@@ -360,16 +348,7 @@ describe('ServerStates.broadcastTx', function () {
               ws.send(
                 JSON.stringify({
                   id: data.id,
-                  data: {
-                    name: 'Bitcoin',
-                    shortcut: 'BTC',
-                    decimals: 8,
-                    version: '0.0.0',
-                    bestHeight: 1,
-                    bestHash: '00',
-                    block0Hash: '00',
-                    testnet: false
-                  }
+                  data: fakeInfo
                 })
               )
               break
@@ -574,16 +553,7 @@ describe('ServerStates.serverCanGetAddressHistory', function () {
           ws.send(
             JSON.stringify({
               id: data.id,
-              data: {
-                name: 'Bitcoin',
-                shortcut: 'BTC',
-                decimals: 8,
-                version: '0.0.0',
-                bestHeight: 1,
-                bestHash: '00',
-                block0Hash: '00',
-                testnet: false
-              }
+              data: fakeInfo
             })
           )
         }
@@ -725,16 +695,7 @@ describe('ServerStates health probe', function () {
           ws.send(
             JSON.stringify({
               id: data.id,
-              data: {
-                name: 'Bitcoin',
-                shortcut: 'BTC',
-                decimals: 8,
-                version: '0.0.0',
-                bestHeight: 1,
-                bestHash: '00',
-                block0Hash: '00',
-                testnet: false
-              }
+              data: fakeInfo
             })
           )
         }
@@ -829,16 +790,7 @@ describe('ServerStates health probe', function () {
             ws.send(
               JSON.stringify({
                 id: data.id,
-                data: {
-                  name: 'Bitcoin',
-                  shortcut: 'BTC',
-                  decimals: 8,
-                  version: '0.0.0',
-                  bestHeight: 1,
-                  bestHash: '00',
-                  block0Hash: '00',
-                  testnet: false
-                }
+                data: fakeInfo
               })
             )
           }
@@ -1020,16 +972,7 @@ describe('ServerStates health probe over time', function () {
           ws.send(
             JSON.stringify({
               id: data.id,
-              data: {
-                name: 'Bitcoin',
-                shortcut: 'BTC',
-                decimals: 8,
-                version: '0.0.0',
-                bestHeight: 1,
-                bestHash: '00',
-                block0Hash: '00',
-                testnet: false
-              }
+              data: fakeInfo
             })
           )
         }
