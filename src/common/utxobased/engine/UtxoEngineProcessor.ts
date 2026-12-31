@@ -1591,7 +1591,8 @@ async function* processCheckTransactionConfirmation(
   try {
     const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
       serverUri,
-      txId
+      txId,
+      isDropped
     )
     isAnswered = true
     // check if blockbook tx is still not confirmed, if so, don't change anything
