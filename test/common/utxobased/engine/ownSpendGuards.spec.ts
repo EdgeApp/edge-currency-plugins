@@ -437,6 +437,32 @@ describe('own-spend guards in the engine', function () {
     return tx.toHex()
   }
 
+  /** The send as the engine made it, with its inputs and outputs. */
+  const makeSentTx = (record: TransactionData): EdgeTransaction => ({
+    ...edgeTxFor(record),
+    otherParams: {
+      unsignedTx: '',
+      ourScriptPubkeys: [
+        receiveScript,
+        walletTools.getScriptPubkey(CHANGE_PATH).scriptPubkey
+      ],
+      psbt: {
+        base64: '',
+        inputs: record.inputs.map(input => ({
+          hash: Buffer.from(input.txId, 'hex').reverse(),
+          index: input.outputIndex,
+          scriptPubkey: Buffer.from(input.scriptPubkey, 'hex'),
+          sequence: input.sequence,
+          value: Number(input.amount)
+        })),
+        outputs: record.outputs.map(output => ({
+          scriptPubkey: Buffer.from(output.scriptPubkey, 'hex'),
+          value: Number(output.amount)
+        }))
+      }
+    }
+  })
+
   /** What a server reports for a transaction, built from its hex */
   const serverTx = (hex: string, opts: { blockHeight: number }): JsonObject => {
     const tx = Transaction.fromHex(hex)
@@ -624,32 +650,6 @@ describe('own-spend guards in the engine', function () {
   })
 
   describe('saveTx()', function () {
-    /** The send as the engine made it, with its inputs and outputs. */
-    const makeSentTx = (record: TransactionData): EdgeTransaction => ({
-      ...edgeTxFor(record),
-      otherParams: {
-        unsignedTx: '',
-        ourScriptPubkeys: [
-          receiveScript,
-          walletTools.getScriptPubkey(CHANGE_PATH).scriptPubkey
-        ],
-        psbt: {
-          base64: '',
-          inputs: record.inputs.map(input => ({
-            hash: Buffer.from(input.txId, 'hex').reverse(),
-            index: input.outputIndex,
-            scriptPubkey: Buffer.from(input.scriptPubkey, 'hex'),
-            sequence: input.sequence,
-            value: Number(input.amount)
-          })),
-          outputs: record.outputs.map(output => ({
-            scriptPubkey: Buffer.from(output.scriptPubkey, 'hex'),
-            value: Number(output.amount)
-          }))
-        }
-      }
-    })
-
     it('reports the balance a send leaves behind, once', async function () {
       const txDatabase = await makeWalletDatabase()
       const dataLayer = await openDataLayer(txDatabase)
@@ -766,13 +766,9 @@ describe('own-spend guards in the engine', function () {
         { scriptPubkey: receiveScript, amount: String(UTXO_VALUE) }
       ])
       const edgeTx: EdgeTransaction = {
-        ...edgeTxFor(record),
+        ...makeSentTx(record),
         memos: [{ type: 'text', value: 'rent' }],
-        ourReceiveAddresses: ['our address'],
-        otherParams: {
-          psbt: { inputs: [], outputs: [] },
-          ourScriptPubkeys: [receiveScript]
-        }
+        ourReceiveAddresses: ['our address']
       }
 
       // The core initializes an engine before anything can be sent from it:
@@ -1034,14 +1030,12 @@ describe('own-spend guards in the engine', function () {
       const record = recordFromHex(await makeOwnSpendHex(), [
         { scriptPubkey: receiveScript, amount: String(UTXO_VALUE) }
       ])
-      const saveTx = engine.saveTx({
-        ...edgeTxFor(record),
-        otherParams: {
-          psbt: { inputs: [], outputs: [] },
-          ourScriptPubkeys: [receiveScript]
-        }
-      })
-      await Promise.race([saving, saveTx])
+      const saveTx = engine.saveTx(makeSentTx(record))
+      const isHeld = await Promise.race([
+        saving.then(() => true),
+        saveTx.then(() => false)
+      ])
+      expect(isHeld).to.equal(true)
       await engine.resyncBlockchain()
       await saveTx
       await engine.killEngine()
