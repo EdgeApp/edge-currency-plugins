@@ -354,12 +354,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
             try {
               subscription.cb(subscription.cleaner(responseMessage.data))
             } catch (error) {
-              console.log({
-                uri: safeUri,
-                error,
-                response: responseMessage,
-                subscription
-              })
+              log.error(
+                `${safeUri} cannot handle a ${subscription.method} notification:`,
+                error
+              )
               throw error
             }
             continue
@@ -387,12 +385,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
                 request.generator.next(nextValue)
               )
             } catch (error) {
-              console.log({
-                uri: safeUri,
-                error,
-                response: responseMessage,
-                request
-              })
+              log.error(
+                `${safeUri} cannot handle the answer to ${request.task.method}:`,
+                error
+              )
               submitNextTask(request.generator, request.generator.throw(error))
             }
             continue

@@ -1,5 +1,7 @@
 import { expect } from 'chai'
+import { asNumber, asObject, asString } from 'cleaners'
 
+import Deferred from '../../../../src/common/utxobased/network/Deferred'
 import {
   makeSocket,
   WsTask
@@ -64,5 +66,69 @@ describe('Socket', function () {
     expect(text).to.include('ws://127.0.0.1')
     expect(text).to.not.include('hunter2')
     expect(text).to.not.include('sesame')
+  })
+
+  it('logs an answer it cannot handle without its contents', async function () {
+    server.answer = ({ method }, reply) => {
+      if (method === 'subscribeNewBlock') {
+        setTimeout(() => reply({ secret: 'their address' }), 10)
+        return undefined
+      }
+      return { secret: 'their address' }
+    }
+    const { log, lines } = makeRecordingLog()
+    const printed: unknown[] = []
+    const { log: realConsoleLog } = console
+    let failure: unknown
+    const task: WsTask<unknown> = {
+      method: 'getAccountInfo',
+      params: { descriptor: 'our address' },
+      cleaner: asObject({ balance: asString })
+    }
+
+    const socket = makeSocket(server.uri, {
+      emitter: new SocketEmitter(),
+      healthCheck: async () => undefined,
+      initOptions: {},
+      log,
+      taskGeneratorFn: async function* () {
+        if (failure != null) return false
+        try {
+          yield task
+        } catch (error: unknown) {
+          failure = error
+        }
+        return true
+      },
+      wakeUpMs: 20,
+      walletId: 'wallet'
+    })
+    const errors = (): string[] =>
+      lines.filter(line => line.level === 'error').map(line => line.text)
+    console.log = (...args: unknown[]) => printed.push(args)
+    try {
+      await socket.connect()
+      socket.subscribe({
+        method: 'subscribeNewBlock',
+        params: {},
+        cb: () => undefined,
+        subscribed: false,
+        cleaner: asObject({ height: asNumber }),
+        deferred: new Deferred()
+      })
+      for (let tries = 0; tries < 200 && errors().length < 2; ++tries) {
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+    } finally {
+      console.log = realConsoleLog
+      socket.disconnect()
+      server.answer = undefined
+    }
+
+    const text = errors().join('\n')
+    expect(text).to.include('the answer to getAccountInfo: TypeError')
+    expect(text).to.include('a subscribeNewBlock notification: TypeError')
+    expect(text).to.not.include('address')
+    expect(printed).to.deep.equal([])
   })
 })
