@@ -4,7 +4,10 @@ import {
   EngineEmitter,
   EngineEvent
 } from '../../../../src/common/plugin/EngineEmitter'
-import { makeDataLayer } from '../../../../src/common/utxobased/db/DataLayer'
+import {
+  BlockRange,
+  makeDataLayer
+} from '../../../../src/common/utxobased/db/DataLayer'
 import { UtxoData } from '../../../../src/common/utxobased/db/types'
 import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
 import {
@@ -894,6 +897,8 @@ describe('makeUtxoEngineProcessor', function () {
     const checkQueued = async (stop: boolean): Promise<number> => {
       let queued = 0
       const tx = {
+        blockHeight: 0,
+        inputs: [],
         get txid() {
           ++queued
           return 'txid'
@@ -901,7 +906,9 @@ describe('makeUtxoEngineProcessor', function () {
       }
       let finishRead: () => void = () => {}
       const { emitter, processor } = makeProcessor({
-        fetchTransactions: async () => {
+        fetchTransactions: async (args: { blockRanges: BlockRange[] }) => {
+          // Nothing has confirmed:
+          if (args.blockRanges[0].min !== -1) return []
           await new Promise<void>(resolve => (finishRead = resolve))
           return [tx]
         }
