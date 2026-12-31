@@ -1055,6 +1055,35 @@ describe('DataLayer atomic writes', () => {
     expect(dataLayer.numTransactions()).eql(1)
   })
 
+  it('completes an address stored without its path', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    const address: AddressData = {
+      scriptPubkey: 'pubkey1',
+      used: true,
+      lastQueriedBlockHeight: 7,
+      lastQuery: 0,
+      lastTouched: 0
+    }
+    const path = {
+      format: 'bip49' as const,
+      changeIndex: 0,
+      addressIndex: 3
+    }
+    await dataLayer.saveAddress(address)
+    await dataLayer.saveAddress({
+      ...address,
+      lastQueriedBlockHeight: 0,
+      path,
+      redeemScript: 'redeem',
+      used: false
+    })
+    expect(await dataLayer.fetchAddress(path)).eql({
+      ...address,
+      path,
+      redeemScript: 'redeem'
+    })
+  })
+
   it('keeps what two saves of one address each found', async () => {
     const dataLayer = await makeFreshDataLayer()
     const address: AddressData = {

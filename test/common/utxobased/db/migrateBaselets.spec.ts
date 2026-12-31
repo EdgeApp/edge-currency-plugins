@@ -799,6 +799,27 @@ describe('migrateBaselets', function () {
     }
   })
 
+  it('completes an address the files hold without its path', async function () {
+    const files = makeMemoryDisklet()
+    await files.setText(
+      'tables/addressByScriptPubkey/a9.json',
+      JSON.stringify({ a9141: { ...address(1), path: undefined } })
+    )
+    await files.setText('tables/addressByScriptPubkey/b0.json', '{"torn": ')
+    await files.setText(
+      'tables/scriptPubkeyByPath/config.json',
+      JSON.stringify({ partitions: { bip49_0: { length: 2 } } })
+    )
+    const db = await freshDatabase()
+    const { log } = makeRecordingLog()
+    await runImport({ txDatabase: db, legacyDisklet: files, log })
+    expect((await addressRows(db)).get('a9141')).deep.include({
+      lastQueriedBlockHeight: 100,
+      path: { format: 'bip49', changeIndex: 0, addressIndex: 1 },
+      redeemScript: 'ab'
+    })
+  })
+
   it('gives a balance to an address stored without one', async function () {
     const files = makeMemoryDisklet()
     await files.setText(
