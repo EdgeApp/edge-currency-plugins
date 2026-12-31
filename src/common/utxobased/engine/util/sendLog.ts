@@ -1,19 +1,24 @@
 /**
- * Remembers which coins and transactions the wallet's own saves changed, and
- * in what order, so an answer that a server was asked for earlier cannot undo
- * them. It is only for answers on their way, so nothing stores it.
+ * Remembers which coins and transactions the wallet's own sends and any
+ * confirmations changed, and in what order, so an answer that a server was
+ * asked for earlier cannot undo them. It is only for answers on their way, so
+ * nothing stores it.
  */
 export interface SendLog {
-  /** The current time, as a count of saves. Take it when asking a server. */
+  /** The current time, as a count of changes. Take it when asking a server. */
   now: () => number
 
-  /** Records one save. Its caller holds the locks of all that it changed. */
+  /**
+   * Records one change. Its caller holds the locks of all that it changed. The
+   * scripts are every one that the transactions spend from or pay to: a coin
+   * that is not stored can still be in an answer.
+   */
   add: (change: { scriptPubkeys: string[]; droppedTxids: string[] }) => void
 
-  /** Whether a save has changed the coins of an address since then. */
+  /** Whether the coins of an address have changed since then. */
   hasNewCoins: (scriptPubkey: string, since: number) => boolean
 
-  /** Whether a save has dropped a transaction since then. */
+  /** Whether a transaction was dropped since then. */
   hasDropped: (txid: string, since: number) => boolean
 }
 

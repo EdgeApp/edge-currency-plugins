@@ -65,7 +65,8 @@ import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
 import {
   findReplacedTxs,
   getReleasedInputs,
-  getReplacedUtxos
+  getReplacedUtxos,
+  listScriptPubkeys
 } from './util/getReplacedUtxos'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
@@ -988,7 +989,11 @@ export async function makeUtxoEngine(
               ourReceiveAddresses: edgeTx.ourReceiveAddresses
             }
           })
-          return { utxos: ownUtxos, droppedTxids }
+          return {
+            utxos: ownUtxos,
+            droppedTxids,
+            scriptPubkeys: listScriptPubkeys([tx, ...replacedTxs])
+          }
         })
 
         if (isTooLate) await reportTx(tx)

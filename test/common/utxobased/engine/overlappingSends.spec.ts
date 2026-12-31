@@ -710,6 +710,12 @@ describe('overlapping sends', function () {
       minedHeight: number
     }
 
+    const addressOf = (scriptPubkey: string): string =>
+      walletTools.scriptPubkeyToAddress({
+        changePath: receivePath(0),
+        scriptPubkey
+      }).address
+
     const wireCoin = ({ coin }: Pick<Fund, 'coin'>): object => ({
       txid: coin.txid,
       vout: coin.vout,
@@ -726,7 +732,7 @@ describe('overlapping sends', function () {
       blockTime: 1,
       fees: tx.fees,
       vin: tx.inputs.map(input => ({
-        addresses: [RECIPIENT_ADDRESS],
+        addresses: [addressOf(input.scriptPubkey)],
         n: input.n,
         sequence: input.sequence,
         txid: input.txId,
@@ -750,11 +756,6 @@ describe('overlapping sends', function () {
         txs: funds.map(fund => fund.tx),
         minedHeight: 0
       }
-      const addressOf = (scriptPubkey: string): string =>
-        walletTools.scriptPubkeyToAddress({
-          changePath: receivePath(0),
-          scriptPubkey
-        }).address
       for (const fund of funds) {
         const address = addressOf(fund.coin.scriptPubkey)
         state.coins.set(address, [...(state.coins.get(address) ?? []), fund])
@@ -907,6 +908,60 @@ describe('overlapping sends', function () {
         ...[...funds.slice(1), paid].map(fundCoin),
         changeOf(send)
       ])
+    })
+
+    it('keeps a coin spent when a newer answer came before the send was saved', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const { address } = walletTools.getAddress(receivePath(0))
+      const held = holdAnswer('getAccountUtxo', address)
+      changeCoins(state, funds)
+      await held.reached
+
+      // The server sees the send, so its next answer removes the coin:
+      changeCoins(state, funds.slice(1))
+      await wakeEngine(state)
+      await waitFor(
+        'the spent coin to go',
+        async () => !(await spendableCoins()).includes(funds[0].coin.id)
+      )
+      await engine.saveTx(send)
+
+      held.release()
+      await wakeEngine(state)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
+    it('keeps a coin spent when an older answer follows a confirmation', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      // Another device makes this send, and the server only reports it:
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const tx = fromEdgeTransaction(send)
+      const { address } = walletTools.getAddress(receivePath(0))
+      state.txs.push(tx)
+      state.history.set(address, [tx])
+      const held = holdAnswer('getAccountUtxo', address)
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
+      await held.reached
+      await waitFor(
+        'the send',
+        async () => (await storedHeight(send.txid)) === 0
+      )
+
+      state.coins.set(address, funds.slice(1))
+      mineBlock(state)
+      await waitFor(
+        'the confirmation',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+      expect(await spendableCoins()).to.not.include(funds[0].coin.id)
+      held.release()
+      await wakeEngine(state)
+      expect(await spendableCoins()).to.have.members(
+        funds.slice(1).map(fund => fund.coin.id)
+      )
     })
 
     it('keeps the change of a send that an older answer leaves out', async function () {

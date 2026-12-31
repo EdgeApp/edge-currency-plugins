@@ -48,6 +48,7 @@ import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
 import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
+import { listScriptPubkeys } from './util/getReplacedUtxos'
 import { makeSendLog, SendLog } from './util/sendLog'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
@@ -63,6 +64,8 @@ export interface SavedSend {
   utxos: UtxoData[]
   /** The transactions that the send takes the place of */
   droppedTxids: string[]
+  /** Every script that the send or a dropped transaction uses */
+  scriptPubkeys: string[]
 }
 
 export interface UtxoEngineProcessor {
@@ -737,11 +740,8 @@ export function makeUtxoEngineProcessor(
         // No server's report of a transaction can come between what this reads
         // and what it writes:
         const changedUtxos = await withLock(common.txLock, async () => {
-          const { droppedTxids, utxos } = await saveSend()
-          common.sendLog.add({
-            droppedTxids,
-            scriptPubkeys: utxos.map(utxo => utxo.scriptPubkey)
-          })
+          const { droppedTxids, scriptPubkeys, utxos } = await saveSend()
+          common.sendLog.add({ droppedTxids, scriptPubkeys })
           return utxos
         })
         const utxoMap: Map<string, UtxoData[]> = new Map()
@@ -1500,6 +1500,10 @@ async function* processCheckTransactionConfirmation(
       await common.dataLayer.updateUtxos({
         remove: tx.inputs.map(input => `${input.txId}_${input.outputIndex}`),
         save
+      })
+      common.sendLog.add({
+        droppedTxids: [],
+        scriptPubkeys: listScriptPubkeys([tx])
       })
     })
     // Process and save new tx

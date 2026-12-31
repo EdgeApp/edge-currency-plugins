@@ -12,6 +12,16 @@ export interface ReplacedTxs {
   otherTxs: TransactionData[]
 }
 
+/** Every script that these transactions spend from or pay to. */
+export const listScriptPubkeys = (txs: TransactionData[]): string[] => {
+  const out = new Set<string>()
+  for (const { inputs, outputs } of txs) {
+    for (const { scriptPubkey } of inputs) out.add(scriptPubkey)
+    for (const { scriptPubkey } of outputs) out.add(scriptPubkey)
+  }
+  return [...out]
+}
+
 /** Finds what a replacement of this send ends. */
 export const findReplacedTxs = async (
   dataLayer: DataLayer,
