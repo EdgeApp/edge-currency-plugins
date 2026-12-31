@@ -974,33 +974,32 @@ export async function makeUtxoEngine(
             replacedTxs = replaced.replacedTxs
             ownUtxos.push(...(await getReplacedUtxos(dataLayer, replaced, tx)))
           }
-          // One write, so no crash can record a send without its change output:
+          const droppedTxids = replacedTxs.map(tx => tx.txid)
+          // One write, so no crash can record a send without its change output,
+          // or leave what it replaces pending. Notes on those stay with them:
           await dataLayer.saveTransactionWithUtxos({
             tx,
             scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
             utxos: ownUtxos,
+            droppedTxids,
             known: {
               feeRateUsed: edgeTx.feeRateUsed,
               memos: edgeTx.memos,
               ourReceiveAddresses: edgeTx.ourReceiveAddresses
             }
           })
-          return {
-            utxos: ownUtxos,
-            droppedTxids: replacedTxs.map(tx => tx.txid)
-          }
+          return { utxos: ownUtxos, droppedTxids }
         })
 
         if (isTooLate) await reportTx(tx)
 
-        // If the transaction being saved replaces a transaction, update it,
-        // and all that spend from it. The stored notes stay with them.
+        // Tell the core about the transactions that this one replaces.
         if (replacedTxs.length > 0) {
-          for (const replaced of replacedTxs) {
-            const droppedTx = await dataLayer.saveTransaction({
-              tx: { ...replaced, blockHeight: -1, confirmations: undefined }
+          for (const { txid } of replacedTxs) {
+            const [droppedTx] = await dataLayer.fetchTransactions({
+              txId: txid
             })
-            await reportTx(droppedTx)
+            if (droppedTx != null) await reportTx(droppedTx)
           }
           // A server's answer can have removed the freed coins already, and no
           // server reports a change to an address the replacement leaves out:

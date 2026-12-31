@@ -273,6 +273,15 @@ const makeTxPatch = (
   return { ...out, txid: patch.txid }
 }
 
+/** An update for a transaction that can no longer confirm. */
+const makeDropPatch = (txid: string): EdgeTxPatch => {
+  const out: { [field: string]: unknown } = {
+    blockHeight: -1,
+    chainStatus: null
+  }
+  return { ...out, txid }
+}
+
 /** Identifies a change path, for the counters the engine reads. */
 export const addressPathToPrefix = (path: ChangePath): string =>
   `${path.format}_${path.changeIndex}`
@@ -307,9 +316,13 @@ export interface DataLayer {
    * Saving them separately is a window in which the transaction is recorded
    * and its own change output is not -- the balance understates, and those
    * coins are unspendable until a resync.
+   *
+   * The same write marks the transactions in `droppedTxids`, which have to be
+   * stored already, as dropped. Marked any later, a crash would leave them
+   * pending.
    */
   saveTransactionWithUtxos: (
-    args: SaveTransactionArgs & { utxos: UtxoData[] }
+    args: SaveTransactionArgs & { droppedTxids?: string[]; utxos: UtxoData[] }
   ) => Promise<TransactionData>
 
   /**
@@ -542,7 +555,8 @@ export async function makeDataLayer(
     tx: TransactionData,
     scriptPubkeys: string[],
     utxos: UtxoData[],
-    known: KnownTxFields
+    known: KnownTxFields,
+    droppedTxids: string[] = []
   ): Promise<TransactionData> => {
     // The stored transaction wins if there is one, so `ourIns` and
     // `ourOuts` accumulate across the calls that discover them.
@@ -552,11 +566,12 @@ export async function makeDataLayer(
     // Every part lands together or not at all:
     const putRows: EdgeTableRows[] = [{ table: 'txDetail', rows: [detail] }]
     if (utxos.length > 0) putRows.push({ table: 'utxo', rows: utxos })
-    const ops: EdgeBatchWrite = { putRows }
+    const patchTxs = droppedTxids.map(makeDropPatch)
+    const ops: EdgeBatchWrite = { putRows, patchTxs }
     if (transaction.isNew) {
       ops.saveTxs = [makeEdgeTx(patch, known, walletId, pluginId)]
     } else {
-      ops.patchTxs = [makeTxPatch(patch, known)]
+      patchTxs.push(makeTxPatch(patch, known))
     }
     await db.batchWrite(ops)
 
@@ -700,6 +715,7 @@ export async function makeDataLayer(
     },
 
     async saveTransactionWithUtxos({
+      droppedTxids = [],
       known = {},
       scriptPubkeys = [],
       tx,
@@ -707,7 +723,8 @@ export async function makeDataLayer(
     }) {
       return await withLock(
         lock,
-        async () => await writeTransaction(tx, scriptPubkeys, utxos, known)
+        async () =>
+          await writeTransaction(tx, scriptPubkeys, utxos, known, droppedTxids)
       )
     },
 

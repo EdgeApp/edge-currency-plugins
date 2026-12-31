@@ -442,6 +442,12 @@ describe('overlapping sends', function () {
     return await engine.signTx(unsigned, keys)
   }
 
+  const fetchCoin = async (id: string): Promise<UtxoData> => {
+    const [coin] = await dataLayer.fetchUtxos({ utxoIds: [id] })
+    if (coin == null) throw new Error(`The wallet has no coin ${id}`)
+    return coin
+  }
+
   const storedHeight = async (txid: string): Promise<number | undefined> => {
     const [tx] = await dataLayer.fetchTransactions({ txId: txid })
     return tx?.blockHeight
@@ -630,6 +636,45 @@ describe('overlapping sends', function () {
     await expectWallet([changeOf(later), changeOf(replacement)])
   })
 
+  it('drops a replaced send in the write that saves its replacement', async function () {
+    const funds = makeCoins(3)
+    await loadWallet(funds)
+    const send = await makeSend(SEND_VALUE, [funds[0]])
+    await engine.saveTx(send)
+    const child = await makeSend(10000, [
+      { coin: await fetchCoin(changeOf(send).id) }
+    ])
+    await engine.saveTx(child)
+    const replacement = await makeReplacement(send)
+
+    // A write that fails changes neither:
+    const { batchWrite } = txDatabase
+    const failWrite = async (): Promise<void> => {
+      throw new Error('disk full')
+    }
+    const save = async (): Promise<string> =>
+      await engine.saveTx(replacement).then(
+        () => 'saved',
+        error => String(error)
+      )
+    txDatabase.batchWrite = failWrite
+    expect(await save()).to.include('disk full')
+    expect(await storedHeight(send.txid)).to.equal(0)
+    expect(await storedHeight(child.txid)).to.equal(0)
+    expect(await storedHeight(replacement.txid)).to.equal(undefined)
+
+    // Nothing gets written after the first write, as in a crash:
+    txDatabase.batchWrite = async ops => {
+      txDatabase.batchWrite = failWrite
+      await batchWrite(ops)
+    }
+    expect(await save()).to.include('disk full')
+    txDatabase.batchWrite = batchWrite
+    expect(await storedHeight(send.txid)).to.equal(-1)
+    expect(await storedHeight(child.txid)).to.equal(-1)
+    expect(await storedHeight(replacement.txid)).to.equal(0)
+  })
+
   it('never pays for a replacement with coins it takes away', async function () {
     const [coin] = makeFunds(100, [1])
     const [other] = makeFunds(2, [2])
@@ -639,10 +684,7 @@ describe('overlapping sends', function () {
     // The only one comes from a send that spends that change:
     const first = await makeSend(COIN_VALUE - 4000, [coin], 20)
     await engine.saveTx(first)
-    const [change] = await dataLayer.fetchUtxos({
-      utxoIds: [changeOf(first).id]
-    })
-    if (change == null) throw new Error('No change coin')
+    const change = await fetchCoin(changeOf(first).id)
     // The picker takes the confirmed coins first:
     const second = await makeSend(SEND_VALUE, [
       { coin: { ...change, blockHeight: 1 } },
@@ -882,9 +924,7 @@ describe('overlapping sends', function () {
       notify(state, 'subscribeAddresses', { address, tx })
       await held.reached
       await engine.saveTx(send)
-      const [coin] = await dataLayer.fetchUtxos({ utxoIds: [change.id] })
-      if (coin == null) throw new Error('No change coin')
-      state.coins.set(address, [{ coin }])
+      state.coins.set(address, [{ coin: await fetchCoin(change.id) }])
       held.release()
       await wakeEngine(state)
 
@@ -945,8 +985,7 @@ describe('overlapping sends', function () {
       await engine.saveTx(send)
       expect(await storedHeight(send.txid)).to.equal(800001)
       const change = changeOf(send)
-      const [coin] = await dataLayer.fetchUtxos({ utxoIds: [change.id] })
-      expect(coin?.blockHeight).to.equal(800001)
+      expect((await fetchCoin(change.id)).blockHeight).to.equal(800001)
       await expectWallet([...funds.slice(1).map(fundCoin), change])
     })
 
