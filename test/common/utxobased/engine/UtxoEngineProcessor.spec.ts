@@ -906,8 +906,8 @@ describe('makeUtxoEngineProcessor', function () {
       let finishRead: () => void = () => {}
       const { emitter, processor } = makeProcessor({
         fetchTransactions: async ({ blockHeight }: { blockHeight: number }) => {
-          // Nothing was dropped:
-          if (blockHeight === -1) return []
+          // Nothing was dropped or has confirmed:
+          if (blockHeight !== 0) return []
           await new Promise<void>(resolve => (finishRead = resolve))
           return [tx]
         }

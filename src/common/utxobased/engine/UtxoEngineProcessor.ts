@@ -50,6 +50,7 @@ import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
 import {
+  fetchConfirmedTxs,
   findConflictingTxs,
   findRivalTxs,
   getReplacedUtxos,
@@ -421,25 +422,29 @@ export function makeUtxoEngineProcessor(
 
   emitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
-    async (_uri: string, _blockHeight: number): Promise<void> => {
+    async (_uri: string, blockHeight: number): Promise<void> => {
       // Add all unconfirmed transactions to the cache to check if these
       // transactions have been confirmed:
       const startGeneration = generation
       try {
-        const { droppedTxs, pendingTxs } = await trackWork(
+        const { pendingTxs, rivalTxs } = await trackWork(
           (async () => {
             const pendingTxs = filterUndefined(
               await dataLayer.fetchTransactions({ blockHeight: 0 })
             )
-            // A miner can still pick a send that was replaced, and no server
-            // announces that:
+            // A miner can still pick a send that was replaced, also in a block
+            // that takes the place of a recent one. No server announces that:
+            const openTxs = [
+              ...pendingTxs,
+              ...(await fetchConfirmedTxs(dataLayer, blockHeight))
+            ]
             const droppedTxs =
-              pendingTxs.length === 0
+              openTxs.length === 0
                 ? []
                 : filterUndefined(
                     await dataLayer.fetchTransactions({ blockHeight: -1 })
                   )
-            return { droppedTxs, pendingTxs }
+            return { pendingTxs, rivalTxs: findRivalTxs(droppedTxs, openTxs) }
           })()
         )
         // A stop during the read leaves nothing to check:
@@ -447,7 +452,7 @@ export function makeUtxoEngineProcessor(
         for (const tx of pendingTxs) {
           taskCache.transactionUpdateCache[tx.txid] = { processing: false }
         }
-        for (const tx of findRivalTxs(droppedTxs, pendingTxs)) {
+        for (const tx of rivalTxs) {
           taskCache.transactionUpdateCache[tx.txid] = {
             isDropped: true,
             processing: false

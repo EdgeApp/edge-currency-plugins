@@ -83,9 +83,25 @@ export const findReplacedTxs = async (
     filterUndefined(await dataLayer.fetchTransactions({ blockHeight: 0 }))
   )
 
+/** How many of the newest blocks another chain of blocks can still replace */
+const REORG_BLOCKS = 6
+
+/** The stored transactions in the blocks around this height. */
+export const fetchConfirmedTxs = async (
+  dataLayer: DataLayer,
+  blockHeight: number,
+  blocks: number = REORG_BLOCKS
+): Promise<TransactionData[]> =>
+  filterUndefined(
+    await dataLayer.fetchTransactions({
+      blockHeight: Math.max(1, blockHeight - blocks),
+      blockHeightMax: blockHeight + blocks
+    })
+  )
+
 /**
- * Finds what these confirmed transactions end: the unconfirmed ones that spend
- * a coin that they spent.
+ * Finds what these confirmed transactions end: those that spend a coin that
+ * they spent, and are unconfirmed or were in a block that is gone.
  */
 export const findConflictingTxs = async (
   dataLayer: DataLayer,
@@ -94,8 +110,10 @@ export const findConflictingTxs = async (
   const confirmedTxids = new Set(confirmedTxs.map(tx => tx.txid))
   // A pending transaction can spend from a dropped one, if a server listed its
   // coins again. So the search goes through those too:
+  const newestHeight = Math.max(...confirmedTxs.map(tx => tx.blockHeight))
   const txs = filterUndefined([
     ...(await dataLayer.fetchTransactions({ blockHeight: 0 })),
+    ...(await fetchConfirmedTxs(dataLayer, newestHeight)),
     ...(await dataLayer.fetchTransactions({ blockHeight: -1 }))
   ]).filter(tx => !confirmedTxids.has(tx.txid))
   const found = addDescendants(findRivalTxs(txs, confirmedTxs), txs)
@@ -143,11 +161,12 @@ export const isRuledOut = async (
   const droppedTxids = await dataLayer.fetchDroppedTxids([...parentTxids])
   if (droppedTxids.length > 0) return true
 
-  const confirmedTxs = await dataLayer.fetchTransactions({
-    blockHeight: Math.max(1, chainHeight - RIVAL_BLOCKS),
-    blockHeightMax: Number.MAX_SAFE_INTEGER
-  })
-  return findRivalTxs(filterUndefined(confirmedTxs), [tx]).length > 0
+  const confirmedTxs = await fetchConfirmedTxs(
+    dataLayer,
+    chainHeight,
+    RIVAL_BLOCKS
+  )
+  return findRivalTxs(confirmedTxs, [tx]).length > 0
 }
 
 /**

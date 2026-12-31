@@ -1320,6 +1320,45 @@ describe('overlapping sends', function () {
       await expectWallet([fundCoin(large), changeOf(send)])
     })
 
+    it('follows a block that swaps a send for its replacement', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+      const kept = await fetchCoin(changeOf(replacement).id)
+
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      state.coins.set(address, [{ coin: sent }])
+      await confirmFirst(state, funds, send)
+      await waitFor(
+        'the replacement to go',
+        async () => (await storedHeight(replacement.txid)) === -1
+      )
+      await wakeEngine(state)
+
+      // Another block takes the place of that one, and nothing is pending:
+      state.history.clear()
+      state.coins.set(address, [{ coin: kept }])
+      state.txs.push(fromEdgeTransaction(replacement))
+      mineBlock(state)
+      await waitFor(
+        'the replacement',
+        async () => (await storedHeight(replacement.txid)) === 800001
+      )
+      expect(await storedHeight(send.txid)).to.equal(-1)
+      await wakeEngine(state)
+      await expectWallet([
+        ...funds.slice(1).map(fundCoin),
+        changeOf(replacement)
+      ])
+    })
+
     it('drops a send when a replacement from elsewhere confirms', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)
