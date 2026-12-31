@@ -928,6 +928,7 @@ export async function makeUtxoEngine(
           edgeTx.otherParams?.replacedTxid
         let replacedTxs: TransactionData[] = []
         let isDropped = false
+        let missingCoinScripts: string[] = []
         const reportTx = async (txid: string): Promise<void> => {
           // Read back, since the core stores the notes in a report:
           const [tx] = await dataLayer.fetchTransactions({ txId: txid })
@@ -984,6 +985,12 @@ export async function makeUtxoEngine(
             )
           }
           const droppedTxids = replacedTxs.map(tx => tx.txid)
+          const changedIds = new Set(ownUtxos.map(utxo => utxo.id))
+          missingCoinScripts = getReleasedInputs(replacedTxs, [tx])
+            .filter(
+              input => !changedIds.has(`${input.txId}_${input.outputIndex}`)
+            )
+            .map(input => input.scriptPubkey)
           // One write, so no crash can record a send without its change output,
           // or leave what it replaces pending. Notes on those stay with them:
           await dataLayer.saveTransactionWithUtxos({
@@ -1013,13 +1020,11 @@ export async function makeUtxoEngine(
         // Tell the core about the transactions that this one replaces.
         if (replacedTxs.length > 0) {
           for (const { txid } of replacedTxs) await reportTx(txid)
-          // A server's answer can have removed the freed coins already, and no
-          // server reports a change to an address the replacement leaves out:
-          await engineProcessor.queryUtxos(
-            getReleasedInputs(replacedTxs, [tx]).map(
-              input => input.scriptPubkey
-            )
-          )
+          // A server's answer can have removed a freed coin already, and no
+          // server reports a change to an address the replacement leaves out.
+          // For one still stored, asking could only remove it, if that server
+          // has not seen the replacement yet:
+          await engineProcessor.queryUtxos(missingCoinScripts)
         }
 
         const sweepKeyTicket = edgeTx.otherParams?.sweepKeyTicket

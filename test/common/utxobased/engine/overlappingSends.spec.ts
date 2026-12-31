@@ -1468,6 +1468,52 @@ describe('overlapping sends', function () {
       await expectWallet([...left.map(fundCoin), changeOf(replacement)])
     })
 
+    it('keeps a freed coin that a server does not list yet', async function () {
+      const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+      const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]
+      const state = await syncWallet(funds)
+      const send = await makeSend(1.5 * COIN_VALUE, funds.slice(0, 2))
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+
+      // The server has seen the send, but not its replacement:
+      for (const index of [0, 2]) {
+        const { address } = walletTools.getAddress(receivePath(index))
+        state.coins.set(address, [])
+      }
+      await engine.saveTx(replacement)
+      await wakeEngine(state)
+
+      const spent = inputIds(replacement)
+      const left = funds.filter(({ coin }) => !spent.includes(coin.id))
+      expect(left.length).to.equal(1)
+      await expectWallet([...left.map(fundCoin), changeOf(replacement)])
+    })
+
+    it('keeps a freed coin that an older answer leaves out', async function () {
+      const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+      const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]
+      const state = await syncWallet(funds)
+      const send = await makeSend(1.5 * COIN_VALUE, funds.slice(0, 2))
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      const spent = inputIds(replacement)
+      const left = funds.filter(({ coin }) => !spent.includes(coin.id))
+      expect(left.length).to.equal(1)
+
+      // The server was asked when it knew the send and not its replacement:
+      const address = addressOf(left[0].coin.scriptPubkey)
+      state.coins.set(address, [])
+      const held = holdAnswer('getAccountUtxo', address)
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(large.tx, 0) })
+      await held.reached
+      await engine.saveTx(replacement)
+      state.coins.set(address, left)
+      held.release()
+      await wakeEngine(state)
+      await expectWallet([...left.map(fundCoin), changeOf(replacement)])
+    })
+
     it('saves a send while a resync clears the wallet', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)
