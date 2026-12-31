@@ -28,12 +28,15 @@ const privateKey = (seed: string): PrivateKey => ({
 describe('extended private key cache', function () {
   it('derives once, then reads the file', async function () {
     const walletLocalEncryptedDisklet = makeMemoryDisklet()
+    const { log, lines } = makeRecordingLog()
     const first = await fetchOrDeriveXprivFromKeys({
       privateKey: privateKey(seedA),
       walletLocalEncryptedDisklet,
       coin: 'bitcoin',
-      log: testLog
+      log
     })
+    // A first launch has no file, which is no problem to report:
+    expect(lines).deep.equals([])
     expect(first).deep.equals(
       deriveXprivFromKeys({ privateKey: privateKey(seedA), coin: 'bitcoin' })
     )
@@ -78,6 +81,38 @@ describe('extended private key cache', function () {
     for (const xpriv of Object.values(derived)) {
       // Not `includes`, whose failure message would print the key:
       expect(lines[0].text.includes(String(xpriv))).equals(false)
+    }
+  })
+
+  it('derives again over a file it cannot use', async function () {
+    const derived = deriveXprivFromKeys({
+      privateKey: privateKey(seedA),
+      coin: 'bitcoin'
+    })
+    const files: { [name: string]: string } = {
+      'not JSON': 'xprv-secret',
+      'not an object': '"xprv-secret"',
+      'a key that is not text': '{"bip49":{"key":"xprv-secret"}}',
+      "without the wallet's own key": '{"bip44":"xprv-secret"}'
+    }
+    for (const name of Object.keys(files)) {
+      const { log, lines } = makeRecordingLog()
+      const walletLocalEncryptedDisklet = makeMemoryDisklet()
+      await walletLocalEncryptedDisklet.setText('walletKeys.json', files[name])
+      const keys = await fetchOrDeriveXprivFromKeys({
+        privateKey: privateKey(seedA),
+        walletLocalEncryptedDisklet,
+        coin: 'bitcoin',
+        log
+      })
+      expect(keys, name).deep.equals(derived)
+      const text = await walletLocalEncryptedDisklet.getText('walletKeys.json')
+      expect(JSON.parse(text), name).deep.equals(derived)
+      expect(
+        lines.map(line => line.level),
+        name
+      ).deep.equals(['warn'])
+      expect(lines[0].text.includes('secret'), name).equals(false)
     }
   })
 
