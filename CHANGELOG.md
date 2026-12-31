@@ -11,6 +11,7 @@
 - fixed: Child-pays-for-parent spends find the outputs of the parent
 - fixed: Saving a send no longer fails when the wallet pauses before its first sync ends
 - fixed: Speeding up a send no longer counts the change of the send it replaces, and frees the coins that only the replaced send spent
+- fixed: Speeding up a send also drops every later send that spends from it, and never spends the coins of one
 - security: Keep private keys of a sweep out of transactions and logs
 
 ## 3.18.1 (2026-12-26)

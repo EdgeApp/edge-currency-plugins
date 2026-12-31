@@ -62,7 +62,11 @@ import {
   UtxoTxOtherParams
 } from './types'
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
-import { getReleasedInputs, getReplacedUtxos } from './util/getReplacedUtxos'
+import {
+  findReplacedTxs,
+  getReleasedInputs,
+  getReplacedUtxos
+} from './util/getReplacedUtxos'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
@@ -369,10 +373,12 @@ export async function makeUtxoEngine(
         freshAddress.segwitAddress ?? freshAddress.publicAddress
 
       // Get all current UTXOs:
+      const { replacedTxs } = await findReplacedTxs(dataLayer, replacedTx)
+      const replacedTxids = new Set(replacedTxs.map(tx => tx.txid))
       const currentUtxos = filterUndefined(await dataLayer.fetchUtxos({}))
-        // Exclude all UTXOs which are from the replaced tx, because
-        // they wont be valid.
-        .filter(utxo => utxo.txid !== replacedTxid)
+        // Exclude all UTXOs which are from the replaced tx, or from any that
+        // spends from it, because they wont be valid.
+        .filter(utxo => !replacedTxids.has(utxo.txid))
 
       // Combine replaced transaction's inputs as UTXOs with the current UTXO set
       const utxos = [...replacedTxUtxos, ...currentUtxos]
@@ -926,15 +932,16 @@ export async function makeUtxoEngine(
         // send has spent:
         const isNewReplacement =
           replacedTx != null && replacedTx.blockHeight !== -1
+        let replacedTxs: TransactionData[] = []
 
         // Reconcile the wider UTXO set and emit the balance change, which is
         // measured against the balance each address last reported.
         await engineProcessor.processUtxos(async () => {
           const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
           if (replacedTx != null && isNewReplacement) {
-            ownUtxos.push(
-              ...(await getReplacedUtxos(dataLayer, replacedTx, tx))
-            )
+            const replaced = await findReplacedTxs(dataLayer, replacedTx)
+            replacedTxs = replaced.replacedTxs
+            ownUtxos.push(...(await getReplacedUtxos(dataLayer, replaced, tx)))
           }
           // One write, so no crash can record a send without its change output:
           await dataLayer.saveTransactionWithUtxos({
@@ -950,24 +957,30 @@ export async function makeUtxoEngine(
           return ownUtxos
         })
 
-        // If the transaction being saved replaces a transaction, update it.
-        if (replacedTx != null) {
-          replacedTx.blockHeight = -1
-          await dataLayer.saveTransaction({ tx: replacedTx })
-          const replacedEdgeTx = await toEdgeTransaction({
-            dataLayer,
-            pluginInfo,
-            tx: replacedTx,
-            walletId: walletInfo.id,
-            walletTools
-          })
-          emitter.emit(EngineEvent.TRANSACTIONS, [
-            { isNew: false, transaction: replacedEdgeTx }
-          ])
+        // If the transaction being saved replaces a transaction, update it,
+        // and all that spend from it. The stored notes stay with them.
+        if (replacedTxs.length > 0) {
+          for (const replaced of replacedTxs) {
+            const droppedTx = await dataLayer.saveTransaction({
+              tx: { ...replaced, blockHeight: -1, confirmations: undefined }
+            })
+            const droppedEdgeTx = await toEdgeTransaction({
+              dataLayer,
+              pluginInfo,
+              tx: droppedTx,
+              walletId: walletInfo.id,
+              walletTools
+            })
+            emitter.emit(EngineEvent.TRANSACTIONS, [
+              { isNew: false, transaction: droppedEdgeTx }
+            ])
+          }
           // A server's answer can have removed the freed coins already, and no
           // server reports a change to an address the replacement leaves out:
           await engineProcessor.queryUtxos(
-            getReleasedInputs(replacedTx, tx).map(input => input.scriptPubkey)
+            getReleasedInputs(replacedTxs, [tx]).map(
+              input => input.scriptPubkey
+            )
           )
         }
 

@@ -1,41 +1,91 @@
+import { filterUndefined } from '../../../../util/filterUndefined'
 import { DataLayer } from '../../db/DataLayer'
 import { TransactionData, TransactionDataInput, UtxoData } from '../../db/types'
 
-/** The inputs of a replaced send that its replacement leaves unspent. */
+export interface ReplacedTxs {
+  /**
+   * The replaced send, and every unconfirmed transaction that spends from it,
+   * however many transactions lie between. None of them can confirm.
+   */
+  replacedTxs: TransactionData[]
+  /** The unconfirmed transactions that the replacement leaves alone. */
+  otherTxs: TransactionData[]
+}
+
+/** Finds what a replacement of this send ends. */
+export const findReplacedTxs = async (
+  dataLayer: DataLayer,
+  replacedTx: TransactionData
+): Promise<ReplacedTxs> => {
+  const replacedTxs = [replacedTx]
+  let otherTxs = filterUndefined(
+    await dataLayer.fetchTransactions({ blockHeight: 0 })
+  ).filter(tx => tx.txid !== replacedTx.txid)
+
+  // The list grows as it is walked, so this reaches every generation:
+  for (let i = 0; i < replacedTxs.length; ++i) {
+    const { txid } = replacedTxs[i]
+    const remaining: TransactionData[] = []
+    for (const tx of otherTxs) {
+      const isChild = tx.inputs.some(input => input.txId === txid)
+      if (isChild) replacedTxs.push(tx)
+      else remaining.push(tx)
+    }
+    otherTxs = remaining
+  }
+  return { replacedTxs, otherTxs }
+}
+
+/**
+ * The inputs of replaced transactions that none of these other transactions
+ * spend, leaving out the coins that the replaced ones created.
+ */
 export const getReleasedInputs = (
-  replacedTx: TransactionData,
-  tx: TransactionData
+  replacedTxs: TransactionData[],
+  otherTxs: TransactionData[]
 ): TransactionDataInput[] => {
-  const spent = new Set(
-    tx.inputs.map(input => `${input.txId}_${input.outputIndex}`)
-  )
-  return replacedTx.inputs.filter(
-    input => !spent.has(`${input.txId}_${input.outputIndex}`)
-  )
+  const replacedTxids = new Set(replacedTxs.map(tx => tx.txid))
+  const spent = new Set<string>()
+  for (const tx of otherTxs) {
+    for (const input of tx.inputs) {
+      spent.add(`${input.txId}_${input.outputIndex}`)
+    }
+  }
+  const out: TransactionDataInput[] = []
+  for (const tx of replacedTxs) {
+    for (const input of tx.inputs) {
+      if (replacedTxids.has(input.txId)) continue
+      if (spent.has(`${input.txId}_${input.outputIndex}`)) continue
+      out.push(input)
+    }
+  }
+  return out
 }
 
 /**
  * The stored coins that change when a send is replaced, as they should be
- * stored: those it created are gone, and those that its replacement does not
- * spend are free again.
+ * stored: those that the replaced transactions created are gone, and those
+ * that nothing else spends are free again.
  *
  * The caller holds the UTXO lock until they are.
  */
 export const getReplacedUtxos = async (
   dataLayer: DataLayer,
-  replacedTx: TransactionData,
+  { replacedTxs, otherTxs }: ReplacedTxs,
   tx: TransactionData
 ): Promise<UtxoData[]> => {
-  const createdIds = replacedTx.outputs.map(
-    output => `${replacedTx.txid}_${output.n}`
+  const createdIds: string[] = []
+  for (const { outputs, txid } of replacedTxs) {
+    for (const output of outputs) createdIds.push(`${txid}_${output.n}`)
+  }
+  const released = new Set(
+    getReleasedInputs(replacedTxs, [tx, ...otherTxs]).map(
+      input => `${input.txId}_${input.outputIndex}`
+    )
   )
-  const releasedIds = getReleasedInputs(replacedTx, tx).map(
-    input => `${input.txId}_${input.outputIndex}`
-  )
-  const released = new Set(releasedIds)
   const out: UtxoData[] = []
   for (const utxo of await dataLayer.fetchUtxos({
-    utxoIds: [...createdIds, ...releasedIds]
+    utxoIds: [...createdIds, ...released]
   })) {
     // A coin marked as spent stays stored until a server's answer, which can
     // bring it back if the replaced send is the one that confirms:

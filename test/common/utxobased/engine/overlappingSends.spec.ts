@@ -6,6 +6,7 @@ import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
+  EdgeMemo,
   EdgeTransaction,
   EdgeTxDatabase,
   JsonObject
@@ -190,6 +191,8 @@ describe('overlapping sends', function () {
   let txDatabase: EdgeTxDatabase
   let dataLayer: DataLayer
   let synced = false
+  // The last height the engine reported for each transaction:
+  const reports = new Map<string, number>()
 
   before(async function () {
     server = await makeFakeBlockbook()
@@ -225,6 +228,7 @@ describe('overlapping sends', function () {
     await engine.killEngine()
     server.answer = undefined
     server.requests.length = 0
+    reports.clear()
   })
 
   after(async function () {
@@ -312,6 +316,11 @@ describe('overlapping sends', function () {
           ...callbacks,
           onAddressesChecked(ratio) {
             if (ratio === 1) synced = true
+          },
+          onTransactions(events) {
+            for (const { transaction } of events) {
+              reports.set(transaction.txid, transaction.blockHeight)
+            }
           }
         },
         log: testLog,
@@ -390,7 +399,8 @@ describe('overlapping sends', function () {
   /** Makes a send, from these coins or the engine's own choice */
   const makeUnsigned = async (
     nativeAmount: number,
-    funds?: Fund[]
+    funds?: Array<Pick<Fund, 'coin'>>,
+    satPerByte: number = 2
   ): Promise<EdgeTransaction> =>
     await engine.makeSpend({
       tokenId: null,
@@ -401,7 +411,7 @@ describe('overlapping sends', function () {
         }
       ],
       networkFeeOption: 'custom',
-      customNetworkFee: { satPerByte: '2' },
+      customNetworkFee: { satPerByte: String(satPerByte) },
       otherParams:
         funds == null
           ? {}
@@ -410,9 +420,27 @@ describe('overlapping sends', function () {
 
   const makeSend = async (
     nativeAmount: number,
-    funds?: Fund[]
+    funds?: Array<Pick<Fund, 'coin'>>,
+    satPerByte?: number
   ): Promise<EdgeTransaction> =>
-    await engine.signTx(await makeUnsigned(nativeAmount, funds), keys)
+    await engine.signTx(
+      await makeUnsigned(nativeAmount, funds, satPerByte),
+      keys
+    )
+
+  /** Makes a replacement for a send, with a higher fee */
+  const makeReplacement = async (
+    send: EdgeTransaction
+  ): Promise<EdgeTransaction> => {
+    const unsigned = await engine.accelerate?.(send)
+    if (unsigned == null) throw new Error('No replacement')
+    return await engine.signTx(unsigned, keys)
+  }
+
+  const storedHeight = async (txid: string): Promise<number | undefined> => {
+    const [tx] = await dataLayer.fetchTransactions({ txId: txid })
+    return tx?.blockHeight
+  }
 
   /** The coins a send spends */
   const inputIds = (tx: EdgeTransaction): string[] => {
@@ -537,9 +565,7 @@ describe('overlapping sends', function () {
     await engine.saveTx(send)
     await expectWallet([fundCoin(large), changeOf(send)])
 
-    const unsigned = await engine.accelerate?.(send)
-    if (unsigned == null) throw new Error('No replacement')
-    const replacement = await engine.signTx(unsigned, keys)
+    const replacement = await makeReplacement(send)
     await engine.saveTx(replacement)
 
     // The large coin takes the place of a small one, which is free again:
@@ -555,6 +581,73 @@ describe('overlapping sends', function () {
     await engine.saveTx(later)
     await engine.saveTx(replacement)
     await expectWallet([changeOf(later), changeOf(replacement)])
+  })
+
+  it('drops every send that spends from a replaced one', async function () {
+    const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+    const [small] = makeFunds(2, [2])
+    await loadWallet([large, small])
+
+    // The second send needs the change of the first and the small coin, and
+    // the third needs the change of the second:
+    const first = await makeSend(2.5 * COIN_VALUE, [large])
+    await engine.saveTx(first)
+    const second = await makeSend(1.2 * COIN_VALUE)
+    expect(inputIds(second)).to.have.members([
+      changeOf(first).id,
+      small.coin.id
+    ])
+    const memos: EdgeMemo[] = [{ type: 'text', value: 'rent' }]
+    await engine.saveTx({ ...second, memos })
+    const third = await makeSend(10000)
+    expect(inputIds(third)).to.deep.equal([changeOf(second).id])
+    await engine.saveTx(third)
+
+    const replacement = await makeReplacement(first)
+    expect(inputIds(replacement)).to.deep.equal([large.coin.id])
+    reports.clear()
+    await engine.saveTx(replacement)
+
+    for (const { txid } of [first, second, third]) {
+      expect(await storedHeight(txid)).to.equal(-1)
+      expect(reports.get(txid)).to.equal(-1)
+    }
+    const [kept] = await dataLayer.fetchTransactions({ txId: second.txid })
+    expect(kept?.memos?.map(memo => memo.value)).to.deep.equal(['rent'])
+    await expectWallet([fundCoin(small), changeOf(replacement)])
+
+    // A later send spends the small coin, and saving the replacement again
+    // does not bring it back:
+    const later = await makeSend(SEND_VALUE, [small])
+    await engine.saveTx(later)
+    await engine.saveTx(replacement)
+    expect(await storedHeight(later.txid)).to.equal(0)
+    await expectWallet([changeOf(later), changeOf(replacement)])
+  })
+
+  it('never pays for a replacement with coins it takes away', async function () {
+    const [coin] = makeFunds(100, [1])
+    const [other] = makeFunds(2, [2])
+    await loadWallet([coin, other])
+
+    // The change is too small to double the fee, so another coin is needed.
+    // The only one comes from a send that spends that change:
+    const first = await makeSend(COIN_VALUE - 4000, [coin], 20)
+    await engine.saveTx(first)
+    const [change] = await dataLayer.fetchUtxos({
+      utxoIds: [changeOf(first).id]
+    })
+    if (change == null) throw new Error('No change coin')
+    // The picker takes the confirmed coins first:
+    const second = await makeSend(SEND_VALUE, [
+      { coin: { ...change, blockHeight: 1 } },
+      { coin: { ...other.coin, blockHeight: 0 } }
+    ])
+    expect(inputIds(second)).to.have.members([change.id, other.coin.id])
+    await engine.saveTx(second)
+
+    const replacement = await makeReplacement(first)
+    expect(inputIds(replacement)).to.deep.equal([coin.coin.id])
   })
 
   describe('with a server', function () {
@@ -803,9 +896,7 @@ describe('overlapping sends', function () {
       })
 
       // The server lists the freed coin again, but does not say so:
-      const unsigned = await engine.accelerate?.(send)
-      if (unsigned == null) throw new Error('No replacement')
-      const replacement = await engine.signTx(unsigned, keys)
+      const replacement = await makeReplacement(send)
       const spent = inputIds(replacement)
       const left = funds.filter(({ coin }) => !spent.includes(coin.id))
       expect(left.length).to.equal(1)
