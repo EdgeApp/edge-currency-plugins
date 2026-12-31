@@ -48,6 +48,7 @@ import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
 import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
+import { makeSendLog, SendLog } from './util/sendLog'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
   getFormatSupportedBranches,
@@ -56,6 +57,13 @@ import {
   validScriptPubkeyFromAddress
 } from './utils'
 import { UtxoWalletTools } from './UtxoWalletTools'
+
+/** What saving a send changed */
+export interface SavedSend {
+  utxos: UtxoData[]
+  /** The transactions that the send takes the place of */
+  droppedTxids: string[]
+}
 
 export interface UtxoEngineProcessor {
   processedPercent: number
@@ -84,11 +92,12 @@ export interface UtxoEngineProcessor {
   loadWifs: (wifs: string[]) => Promise<void>
 
   /**
-   * Runs `saveUtxos`, which saves a send and returns the coins it changed, and
-   * then updates the balance of each address they are at. Nothing else changes
-   * a coin until all of it is done.
+   * Runs `saveSend`, which saves a send and returns what it changed, and then
+   * updates the balance of each address with a changed coin. Nothing else
+   * changes a coin until all of it is done, and no server's answer from before
+   * it can undo it.
    */
-  processUtxos: (saveUtxos: () => Promise<UtxoData[]>) => Promise<void>
+  processSend: (saveSend: () => Promise<SavedSend>) => Promise<void>
 
   /** Asks a server again for the coins of these addresses of the wallet's. */
   queryUtxos: (scriptPubkeys: string[]) => Promise<void>
@@ -361,6 +370,7 @@ export function makeUtxoEngineProcessor(
     log,
     maxSeenTxBlockHeight: 0,
     seenTxCheckpoint,
+    sendLog: makeSendLog(),
     serverStates,
     walletFormats,
     lock,
@@ -722,13 +732,18 @@ export function makeUtxoEngineProcessor(
         }
       }
     },
-    async processUtxos(saveUtxos) {
+    async processSend(saveSend) {
       const work = withLock(common.utxoLock, async () => {
+        const { droppedTxids, utxos: changedUtxos } = await saveSend()
+        common.sendLog.add({
+          droppedTxids,
+          scriptPubkeys: changedUtxos.map(utxo => utxo.scriptPubkey)
+        })
         const utxoMap: Map<string, UtxoData[]> = new Map()
         const utxoIds: Set<string> = new Set()
 
         // Map updated utxos
-        for (const utxo of await saveUtxos()) {
+        for (const utxo of changedUtxos) {
           const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
           if (!utxoMap.has(utxo.scriptPubkey))
             utxoMap.set(utxo.scriptPubkey, utxoSet)
@@ -893,6 +908,7 @@ interface CommonParams {
   log: EdgeLog
   maxSeenTxBlockHeight: number
   seenTxCheckpoint: (value?: string) => string | undefined
+  sendLog: SendLog
   serverStates: ServerStates
   walletFormats: CurrencyFormat[]
   lock: AwaitLock
@@ -936,6 +952,10 @@ interface AddressSubscribeCache {
 interface DataLayerUtxoCacheItem {
   processing: boolean
   full: boolean
+  address: string
+  /** The time in the send log when the server was asked */
+  askedAt: number
+  path: ChangePath
   requiredCount: number
   utxos: UtxoData[]
 }
@@ -1136,12 +1156,28 @@ export async function* pickNextTask(
       if (!cacheItem.processing && cacheItem.full) {
         cacheItem.processing = true
         try {
-          await withLock(common.utxoLock, async () => {
+          const isSaved = await withLock(common.utxoLock, async () => {
+            // The server may not have known of a send saved since it was asked:
+            if (common.sendLog.hasNewCoins(scriptPubkey, cacheItem.askedAt)) {
+              return false
+            }
             await processDataLayerUtxos(common, {
               scriptPubkey,
               utxos: cacheItem.utxos
             })
+            return true
           })
+          if (!isSaved) {
+            // A newer answer can have come while this waited for the lock:
+            if (dataLayerUtxoCache[scriptPubkey] === cacheItem) {
+              removeItem(dataLayerUtxoCache, scriptPubkey)
+              addressForUtxosCache[cacheItem.address] = {
+                processing: false,
+                path: cacheItem.path
+              }
+            }
+            continue
+          }
           // Only an answer is progress. A send can be saved with no sync under
           // way. This follows the lookahead, as in processAddressForTransactions:
           await common.updateProgressRatio(scriptPubkey, 'utxos')
@@ -1545,6 +1581,7 @@ export async function* processAddressForTransactions(
         : addressData.lastQueriedBlockHeight
 
     isAsking = true
+    const askedAt = common.sendLog.now()
     const addressResponse = yield* common.serverStates.addressQueryTask(
       serverUri,
       address,
@@ -1581,6 +1618,16 @@ export async function* processAddressForTransactions(
         const [existingTx] = await common.dataLayer.fetchTransactions({
           txId: txResponse.txid
         })
+
+        // The server may not have known of a replacement saved since it was
+        // asked. A later answer that lists the transaction brings it back:
+        if (
+          tx.blockHeight === 0 &&
+          existingTx?.blockHeight === -1 &&
+          common.sendLog.hasDropped(tx.txid, askedAt)
+        ) {
+          return undefined
+        }
 
         // An unconfirmed transaction that spends from this wallet, seen for the
         // first time, is dropped when its signatures are shown not to be the
@@ -1827,6 +1874,7 @@ async function* processAddressForUtxos(
   } = common.taskCache
   let isAnswered = false
   try {
+    const askedAt = common.sendLog.now()
     const utxos: AddressUtxosResponse = yield* common.serverStates.utxoListQueryTask(
       serverUri,
       address
@@ -1842,6 +1890,9 @@ async function* processAddressForUtxos(
     const answer: DataLayerUtxoCacheItem = {
       processing: false,
       full: utxos.length === 0,
+      address,
+      askedAt,
+      path: cacheItem.path,
       requiredCount: utxos.length,
       utxos: []
     }

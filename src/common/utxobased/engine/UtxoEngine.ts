@@ -936,7 +936,7 @@ export async function makeUtxoEngine(
 
         // Reconcile the wider UTXO set and emit the balance change, which is
         // measured against the balance each address last reported.
-        await engineProcessor.processUtxos(async () => {
+        await engineProcessor.processSend(async () => {
           const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
           if (replacedTx != null && isNewReplacement) {
             const replaced = await findReplacedTxs(dataLayer, replacedTx)
@@ -954,7 +954,10 @@ export async function makeUtxoEngine(
               ourReceiveAddresses: edgeTx.ourReceiveAddresses
             }
           })
-          return ownUtxos
+          return {
+            utxos: ownUtxos,
+            droppedTxids: replacedTxs.map(tx => tx.txid)
+          }
         })
 
         // If the transaction being saved replaces a transaction, update it,

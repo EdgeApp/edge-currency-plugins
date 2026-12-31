@@ -7,6 +7,7 @@ import {
 import { makeDataLayer } from '../../../../src/common/utxobased/db/DataLayer'
 import { UtxoData } from '../../../../src/common/utxobased/db/types'
 import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
+import { makeSendLog } from '../../../../src/common/utxobased/engine/util/sendLog'
 import {
   makeUtxoEngineProcessor,
   pickNextTask,
@@ -113,6 +114,8 @@ describe('pickNextTask with UTXOs to save', function () {
         transactionUpdateCache: {}
       },
       updateProgressRatio: async () => undefined,
+      sendLog: makeSendLog(),
+      txLock: new AwaitLock(),
       utxoLock: new AwaitLock(),
       walletFormats: []
     }
@@ -240,6 +243,8 @@ describe('pickNextTask with an answer from the server', function () {
         transactionUpdateCache: {}
       },
       updateProgressRatio: async () => undefined,
+      sendLog: makeSendLog(),
+      txLock: new AwaitLock(),
       utxoLock: new AwaitLock(),
       walletFormats: [],
       walletInfo: { id: 'wallet' },

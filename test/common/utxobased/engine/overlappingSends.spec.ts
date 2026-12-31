@@ -31,7 +31,12 @@ import {
 import { info as bitcoin } from '../../../../src/common/utxobased/info/bitcoin'
 import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
-import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
+import {
+  accountInfo,
+  FakeBlockbook,
+  makeFakeBlockbook,
+  NO_ANSWER
+} from '../../../util/fakeBlockbook'
 import { noOp, testLog } from '../../../util/testLog'
 import {
   makeFakeIo,
@@ -653,7 +658,9 @@ describe('overlapping sends', function () {
   describe('with a server', function () {
     interface ServerState {
       /** What the server lists as unspent, per address */
-      coins: Map<string, Fund[]>
+      coins: Map<string, Array<Pick<Fund, 'coin'>>>
+      /** What the server lists as unconfirmed history, per address */
+      history: Map<string, TransactionData[]>
       push: Map<string, (data: unknown) => void>
       /** The transactions the server can be asked for */
       txs: TransactionData[]
@@ -661,7 +668,7 @@ describe('overlapping sends', function () {
       minedHeight: number
     }
 
-    const wireCoin = ({ coin }: Fund): object => ({
+    const wireCoin = ({ coin }: Pick<Fund, 'coin'>): object => ({
       txid: coin.txid,
       vout: coin.vout,
       value: coin.value,
@@ -696,6 +703,7 @@ describe('overlapping sends', function () {
     const syncWallet = async (funds: Fund[]): Promise<ServerState> => {
       const state: ServerState = {
         coins: new Map(),
+        history: new Map(),
         push: new Map(),
         txs: funds.map(fund => fund.tx),
         minedHeight: 0
@@ -718,6 +726,14 @@ describe('overlapping sends', function () {
             return
           case 'getAccountUtxo':
             return (state.coins.get(descriptor) ?? []).map(wireCoin)
+          case 'getAccountInfo': {
+            const txs = state.history.get(descriptor)
+            if (txs == null) return
+            return accountInfo(
+              descriptor,
+              txs.map(tx => wireTx(tx, 0))
+            )
+          }
           case 'getTransaction': {
             const tx = state.txs.find(tx => tx.txid === txid)
             if (tx != null) return wireTx(tx, state.minedHeight)
@@ -730,6 +746,27 @@ describe('overlapping sends', function () {
       await waitFor('the wallet to sync', () => synced)
       expect(balance()).to.equal(totalOf(funds))
       return state
+    }
+
+    /**
+     * Holds the next answer to this request about an address. It says what the
+     * server knew when it was asked.
+     */
+    const holdAnswer = (method: string, address: string): Gate => {
+      const { answer } = server
+      const gate = makeGate()
+      server.answer = (request, reply) => {
+        const data = answer?.(request, reply)
+        const { descriptor } = request.params
+        if (request.method !== method || descriptor !== address) return data
+        server.answer = answer
+        gate
+          .wait()
+          .then(() => reply(data))
+          .catch(noOp)
+        return NO_ANSWER
+      }
+      return gate
     }
 
     /** Another coin at the first address, from a payment not seen yet */
@@ -805,6 +842,85 @@ describe('overlapping sends', function () {
       ])
     })
 
+    it('asks again when a send was saved since it asked', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const { address } = walletTools.getAddress(receivePath(0))
+
+      const held = holdAnswer('getAccountUtxo', address)
+      changeCoins(state, funds)
+      await held.reached
+      await engine.saveTx(send)
+      const paid = makeNewCoin(200)
+      state.coins.set(address, [...funds.slice(1), paid])
+      held.release()
+      await wakeEngine(state)
+      expect(await spendableCoins()).to.not.include(funds[0].coin.id)
+      await waitFor('the newer answer', async () =>
+        (await spendableCoins()).includes(paid.coin.id)
+      )
+
+      await expectWallet([
+        ...[...funds.slice(1), paid].map(fundCoin),
+        changeOf(send)
+      ])
+    })
+
+    it('keeps the change of a send that an older answer leaves out', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const change = changeOf(send)
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+
+      const held = holdAnswer('getAccountUtxo', address)
+      const tx = wireTx(state.txs[0], 0)
+      notify(state, 'subscribeAddresses', { address, tx })
+      await held.reached
+      await engine.saveTx(send)
+      const [coin] = await dataLayer.fetchUtxos({ utxoIds: [change.id] })
+      if (coin == null) throw new Error('No change coin')
+      state.coins.set(address, [{ coin }])
+      held.release()
+      await wakeEngine(state)
+
+      await expectWallet([...funds.slice(1).map(fundCoin), change])
+    })
+
+    it('keeps a replaced send dropped until a newer answer lists it', async function () {
+      const [fund] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+      const state = await syncWallet([fund])
+      const send = await makeSend(SEND_VALUE, [fund])
+      await engine.saveTx(send)
+      const { address } = walletTools.getAddress(receivePath(1))
+      const sentTx = fromEdgeTransaction(send)
+      const replacement = await makeReplacement(send)
+
+      // This answer is from before the server saw the replacement:
+      state.history.set(address, [sentTx])
+      state.coins.set(address, [])
+      const held = holdAnswer('getAccountInfo', address)
+      const tx = wireTx(sentTx, 0)
+      notify(state, 'subscribeAddresses', { address, tx })
+      await held.reached
+      await engine.saveTx(replacement)
+      expect(await storedHeight(send.txid)).to.equal(-1)
+      held.release()
+      await wakeEngine(state)
+      expect(await storedHeight(send.txid)).to.equal(-1)
+
+      // The server knows better than the wallet which of the two is alive:
+      notify(state, 'subscribeAddresses', { address, tx })
+      await waitFor(
+        'the send to come back',
+        async () => (await storedHeight(send.txid)) === 0
+      )
+    })
+
     it('applies the newest of two answers that arrive during a save', async function () {
       const funds = makeCoins(3)
       const paid = makeNewCoin(200)
@@ -820,6 +936,8 @@ describe('overlapping sends', function () {
       await answer(state, [...funds.slice(1), paid])
       held.release()
       await save
+      // The wallet asks again, as both answers are older than the save:
+      await wakeEngine(state)
 
       await expectWallet([
         ...[...funds.slice(1), paid].map(fundCoin),
