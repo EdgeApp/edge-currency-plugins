@@ -765,9 +765,8 @@ describe('own-spend guards in the engine', function () {
       let coinWrites = 0
       let overlaps = 0
       txDatabase.batchWrite = async ops => {
-        const isCoinWrite =
-          ops.putRows?.length === 1 && ops.putRows[0].table === 'utxo'
-        if (!isCoinWrite) return await batchWrite(ops)
+        const isCoinWrite = ops.putRows?.some(({ table }) => table === 'utxo')
+        if (isCoinWrite !== true) return await batchWrite(ops)
         if (++active > 1) ++overlaps
         await new Promise(resolve => setTimeout(resolve, 50))
         await batchWrite(ops)
@@ -838,15 +837,15 @@ describe('own-spend guards in the engine', function () {
           readChange,
           txDatabase
         } = await makeTwoSends()
-        // Hold each write that only touches coins, so that the second send
-        // begins during the first one's:
+        // Hold each write that touches coins, so that the second send begins
+        // during the first one's:
         const { batchWrite } = txDatabase
         let onCoinWrite: () => void = noOp
         const writingCoins = new Promise<void>(resolve => {
           onCoinWrite = resolve
         })
         txDatabase.batchWrite = async ops => {
-          if (ops.putRows?.length === 1 && ops.putRows[0].table === 'utxo') {
+          if (ops.putRows?.some(({ table }) => table === 'utxo') === true) {
             onCoinWrite()
             await new Promise(resolve => setTimeout(resolve, 50))
           }
@@ -854,7 +853,6 @@ describe('own-spend guards in the engine', function () {
         }
         const savingFirst = engine.saveTx(first)
         await writingCoins
-        expect((await readChange())?.spent).to.equal(false)
         await Promise.all([savingFirst, engine.saveTx(second)])
 
         expect((await readChange())?.spent).to.equal(true)
@@ -1060,15 +1058,15 @@ describe('own-spend guards in the engine', function () {
 
     it('never keeps a balance without the addresses it adds up', async function () {
       const { txDatabase: usedDatabase } = await makeUsedWallet()
-      // What the wallet's one address adds up to:
+      // What the wallet's two addresses add up to:
       await usedDatabase.putRows([
         {
           table: 'meta',
           rows: [
             {
               id: WALLET_META_KEY,
-              balance: '5',
-              addressBalances: { [OLD_SCRIPT]: '5' },
+              balance: '100005',
+              addressBalances: { [OLD_SCRIPT]: '5', [receiveScript]: '100000' },
               lastSeenBlockHeight: 500
             }
           ]
@@ -1114,7 +1112,7 @@ describe('own-spend guards in the engine', function () {
         const address = await dataLayer.fetchAddress(OLD_SCRIPT)
         if (failAt === 0) {
           expect(address?.balance).to.equal('5')
-          expect(await readBalance()).to.equal('5')
+          expect(await readBalance()).to.equal('100005')
         } else {
           expect(address, `step ${failAt}`).to.equal(undefined)
           expect(await readBalance(), `step ${failAt}`).to.equal('0')
@@ -1166,18 +1164,16 @@ describe('own-spend guards in the engine', function () {
       expect(after).to.equal(before)
     })
 
-    const resyncDuringWrite = async (heldWrite: number): Promise<void> => {
+    it('waits for a send that is being saved before it clears', async function () {
       const { files, txDatabase } = await makeUsedWallet()
       const engine = await makeEngine(txDatabase, testLog, {}, files)
       await engine.addGapLimitAddresses([])
       const { batchWrite } = txDatabase
       const saving = new Promise<void>(resolve => {
-        let writes = 0
         txDatabase.batchWrite = async ops => {
-          if (++writes === heldWrite) {
-            resolve()
-            await new Promise(resolve => setTimeout(resolve, 300))
-          }
+          txDatabase.batchWrite = batchWrite
+          resolve()
+          await new Promise(resolve => setTimeout(resolve, 300))
           await batchWrite(ops)
         }
       })
@@ -1194,15 +1190,6 @@ describe('own-spend guards in the engine', function () {
       await saveTx
       await engine.killEngine()
       await expectEmpty(txDatabase)
-    }
-
-    it('waits for a write still under way before it clears', async function () {
-      // The second write reconciles the coins, after the send is saved:
-      await resyncDuringWrite(2)
-    })
-
-    it('waits for the whole of a send, not only its current write', async function () {
-      await resyncDuringWrite(1)
     })
   })
 
@@ -1775,6 +1762,7 @@ describe('own-spend guards in the engine', function () {
         electrumHistoryAddresses: new Set(),
         lock: new AwaitLock(),
         txLock: new AwaitLock(),
+        utxoLock: new AwaitLock(),
         reportFailure: noOp,
         updateProgressRatio: noOp,
         updateSeenTxCheckpoint: noOp,

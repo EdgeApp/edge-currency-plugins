@@ -50,6 +50,26 @@ interface SaveTransactionArgs {
   tx: TransactionData
   scriptPubkeys?: string[]
   known?: KnownTxFields
+  /**
+   * The transaction as the caller read it. A resync can delete the row before
+   * this is written, and a server's report does not say what is ours.
+   */
+  storedTx?: TransactionData
+}
+
+/** A new balance, for an address whose coins changed. */
+export interface BalanceChange {
+  scriptPubkey: string
+  balance: string
+}
+
+/** One change to the wallet, which is written together or not at all. */
+interface WriteArgs {
+  droppedTxids?: string[]
+  remove?: string[]
+  save?: UtxoData[]
+  scriptPubkey?: string
+  transaction?: SaveTransactionArgs
 }
 
 /** A range of block heights, with both ends in it */
@@ -290,6 +310,15 @@ const makeTxPatch = (
   return { ...out, txid: patch.txid }
 }
 
+/** An update for a transaction that can no longer confirm. */
+const makeDropPatch = (txid: string): EdgeTxPatch => {
+  const out: { [field: string]: unknown } = {
+    blockHeight: -1,
+    chainStatus: null
+  }
+  return { ...out, txid }
+}
+
 /** Identifies a change path, for the counters the engine reads. */
 export const addressPathToPrefix = (path: ChangePath): string =>
   `${path.format}_${path.changeIndex}`
@@ -318,24 +347,45 @@ export interface DataLayer {
 
   saveTransaction: (args: SaveTransactionArgs) => Promise<TransactionData>
 
+  /** What saving this transaction would store, without storing it. */
+  mergeTransaction: (args: SaveTransactionArgs) => Promise<TransactionData>
+
   /**
-   * A transaction and the UTXOs it creates, written together or not at all.
+   * A transaction and the UTXOs it creates, removes and changes, written
+   * together or not at all.
    *
    * Saving them separately is a window in which the transaction is recorded
    * and its own change output is not -- the balance understates, and those
    * coins are unspendable until a resync.
+   *
+   * The same write marks the transactions in `droppedTxids` as dropped, and
+   * updates the balance of each address with a changed coin. Any later, a
+   * crash would leave them as they were.
    */
   saveTransactionWithUtxos: (
-    args: SaveTransactionArgs & { utxos: UtxoData[] }
-  ) => Promise<TransactionData>
+    args: SaveTransactionArgs & {
+      droppedTxids?: string[]
+      removeUtxoIds?: string[]
+      utxos: UtxoData[]
+    }
+  ) => Promise<{ balanceChanges: BalanceChange[]; tx: TransactionData }>
 
   /**
-   * UTXO removals and writes, applied together or not at all.
+   * UTXO removals and writes, applied together or not at all, along with the
+   * balances and dropped transactions, as above.
    *
    * Removing first and writing second is a window in which the coins a
    * replacement spends are gone and nothing accounts for them.
+   *
+   * A server's answer names its address as `scriptPubkey`, which corrects the
+   * stored balance of that address even if no coin changes.
    */
-  updateUtxos: (args: { remove: string[]; save: UtxoData[] }) => Promise<void>
+  updateUtxos: (args: {
+    droppedTxids?: string[]
+    remove: string[]
+    save: UtxoData[]
+    scriptPubkey?: string
+  }) => Promise<BalanceChange[]>
   numTransactions: () => number
   removeTransaction: (txId: string) => Promise<void>
   fetchTransactions: (
@@ -544,13 +594,20 @@ export async function makeDataLayer(
    * Shared by both save paths, so the atomic one cannot drift from the
    * ordinary one in how it accumulates `ourIns` and `ourOuts`.
    */
-  const prepareTransaction = async (
-    tx: TransactionData,
-    scriptPubkeys: string[]
-  ): Promise<{ tx: TransactionData; isNew: boolean }> => {
+  const prepareTransaction = async ({
+    scriptPubkeys = [],
+    storedTx,
+    tx
+  }: SaveTransactionArgs): Promise<{ tx: TransactionData; isNew: boolean }> => {
     const stored = await readChainTx(tx.txid)
     const [existing] = await joinTransactions(stored == null ? [] : [stored])
-    const transaction = existing ?? tx
+    const base = existing ?? storedTx ?? tx
+    // A copy, since the caller keeps its own:
+    const transaction = {
+      ...base,
+      ourIns: [...base.ourIns],
+      ourOuts: [...base.ourOuts]
+    }
 
     for (const scriptPubkey of scriptPubkeys) {
       for (const input of transaction.inputs) {
@@ -580,35 +637,147 @@ export async function makeDataLayer(
     }
     transaction.blockHeight = tx.blockHeight
     // Kept even when the detail row is missing:
-    transaction.memos = stored?.memos
+    transaction.memos = stored?.memos ?? storedTx?.memos
     return { tx: transaction, isNew: stored == null }
   }
 
-  /** Saves a transaction and the coins it creates. Runs under the lock. */
-  const writeTransaction = async (
-    tx: TransactionData,
-    scriptPubkeys: string[],
-    utxos: UtxoData[],
-    known: KnownTxFields
-  ): Promise<TransactionData> => {
+  const fetchUtxos: DataLayer['fetchUtxos'] = async args => {
+    const { scriptPubkey, utxoIds } = args
+    if (utxoIds?.length === 0) return []
+
+    if (scriptPubkey != null) {
+      const byScript = (await db.findRows('utxo', {
+        equals: { '$.scriptPubkey': scriptPubkey }
+      })) as UtxoData[]
+      if (utxoIds == null) return byScript
+      const wanted = new Set(utxoIds)
+      return byScript.filter(utxo => wanted.has(utxo.id))
+    }
+
+    if (utxoIds == null) {
+      return (await db.findRows('utxo', {})) as UtxoData[]
+    }
+
+    const [result] = await db.getRows([{ table: 'utxo', keys: utxoIds }])
+    return result.rows as Array<UtxoData | undefined>
+  }
+
+  const fetchAddresses: DataLayer['fetchAddresses'] = async scriptPubkeys => {
+    if (scriptPubkeys.length === 0) return []
+    const [result] = await db.getRows([
+      { table: 'address', keys: scriptPubkeys }
+    ])
+    return result.rows as Array<AddressData | undefined>
+  }
+
+  /**
+   * The addresses that these coins give another balance, with that balance.
+   * Runs under the lock.
+   */
+  const findChangedAddresses = async (
+    remove: string[],
+    save: UtxoData[],
+    scriptPubkey?: string
+  ): Promise<AddressData[]> => {
+    const scriptPubkeys = new Set(save.map(utxo => utxo.scriptPubkey))
+    if (scriptPubkey != null) scriptPubkeys.add(scriptPubkey)
+    for (const utxo of await fetchUtxos({ utxoIds: remove })) {
+      if (utxo != null) scriptPubkeys.add(utxo.scriptPubkey)
+    }
+    const changedIds = new Set([...remove, ...save.map(utxo => utxo.id)])
+
+    const out: AddressData[] = []
+    for (const address of await fetchAddresses([...scriptPubkeys])) {
+      if (address == null) continue
+      const { scriptPubkey } = address
+      const stored = await fetchUtxos({ scriptPubkey })
+      let balance = '0'
+      for (const utxo of [
+        ...stored.filter(utxo => utxo != null && !changedIds.has(utxo.id)),
+        ...save.filter(utxo => utxo.scriptPubkey === scriptPubkey)
+      ]) {
+        if (utxo?.spent === false) balance = bs.add(balance, utxo.value)
+      }
+      const oldBalance = address.balance ?? ''
+      if (balance === (oldBalance === '' ? '0' : oldBalance)) continue
+      out.push({ ...address, balance, used: true })
+    }
+    return out
+  }
+
+  /**
+   * Writes a transaction, coins, balances and dropped transactions, together
+   * or not at all. Runs under the lock.
+   */
+  const write = async (
+    args: WriteArgs
+  ): Promise<{ balanceChanges: BalanceChange[]; tx?: TransactionData }> => {
+    const {
+      droppedTxids = [],
+      remove = [],
+      save = [],
+      scriptPubkey,
+      transaction
+    } = args
+
     // The stored transaction wins if there is one, so `ourIns` and
     // `ourOuts` accumulate across the calls that discover them.
-    const transaction = await prepareTransaction(tx, scriptPubkeys)
-    const { patch, detail } = splitTransactionRows(transaction.tx)
+    const prepared =
+      transaction == null ? undefined : await prepareTransaction(transaction)
+    const addresses = await findChangedAddresses(remove, save, scriptPubkey)
 
-    // Every part lands together or not at all:
-    const putRows: EdgeTableRows[] = [{ table: 'txDetail', rows: [detail] }]
-    if (utxos.length > 0) putRows.push({ table: 'utxo', rows: utxos })
-    const ops: EdgeBatchWrite = { putRows }
-    if (transaction.isNew) {
-      ops.saveTxs = [makeEdgeTx(patch, known, walletId, pluginId)]
-    } else {
-      ops.patchTxs = [makeTxPatch(patch, known)]
+    const putRows: EdgeTableRows[] = []
+    const patchTxs = droppedTxids.map(makeDropPatch)
+    const ops: EdgeBatchWrite = { putRows, patchTxs }
+    if (prepared != null) {
+      const { known = {} } = transaction ?? {}
+      const { patch, detail } = splitTransactionRows(prepared.tx)
+      putRows.push({ table: 'txDetail', rows: [detail] })
+      if (prepared.isNew) {
+        const { memos } = prepared.tx
+        ops.saveTxs = [
+          makeEdgeTx(patch, { memos, ...known }, walletId, pluginId)
+        ]
+      } else {
+        patchTxs.push(makeTxPatch(patch, known))
+      }
     }
-    await db.batchWrite(ops)
+    if (save.length > 0) putRows.push({ table: 'utxo', rows: save })
+    if (addresses.length > 0)
+      putRows.push({ table: 'address', rows: addresses })
+    if (remove.length > 0) ops.removeRows = [{ table: 'utxo', keys: remove }]
 
-    if (transaction.isNew) ++numTransactions
-    return transaction.tx
+    if (putRows.length > 0 || patchTxs.length > 0 || remove.length > 0) {
+      try {
+        await db.batchWrite(ops)
+      } catch (error: unknown) {
+        // A resync deletes the transactions before it stops the engine, and
+        // the core refuses to change one that is gone. The rest still counts:
+        const gone = new Set<string>()
+        for (const { txid } of patchTxs) {
+          if ((await readChainTx(txid)) == null) gone.add(txid)
+        }
+        if (gone.size === 0) throw error
+        return await write({
+          ...args,
+          droppedTxids: droppedTxids.filter(txid => !gone.has(txid)),
+          // It becomes a new row, which still needs what the old one knew:
+          transaction:
+            transaction == null
+              ? undefined
+              : { ...transaction, storedTx: prepared?.tx }
+        })
+      }
+    }
+
+    if (prepared?.isNew === true) ++numTransactions
+    return {
+      balanceChanges: addresses.map(({ balance = '0', scriptPubkey }) => ({
+        balance,
+        scriptPubkey
+      })),
+      tx: prepared?.tx
+    }
   }
 
   /** Saves an address over whatever is stored. Runs under the lock. */
@@ -717,53 +886,41 @@ export async function makeDataLayer(
       ]
     },
 
-    async fetchUtxos(args): Promise<Array<UtxoData | undefined>> {
-      const { scriptPubkey, utxoIds } = args
-      if (utxoIds?.length === 0) return []
+    fetchUtxos,
 
-      if (scriptPubkey != null) {
-        const byScript = (await db.findRows('utxo', {
-          equals: { '$.scriptPubkey': scriptPubkey }
-        })) as UtxoData[]
-        if (utxoIds == null) return byScript
-        const wanted = new Set(utxoIds)
-        return byScript.filter(utxo => wanted.has(utxo.id))
-      }
-
-      if (utxoIds == null) {
-        return (await db.findRows('utxo', {})) as UtxoData[]
-      }
-
-      const [result] = await db.getRows([{ table: 'utxo', keys: utxoIds }])
-      return result.rows as Array<UtxoData | undefined>
+    async mergeTransaction(args) {
+      const { known = {} } = args
+      const { tx: merged } = await prepareTransaction(args)
+      return { ...merged, memos: known.memos ?? merged.memos }
     },
 
     async saveTransaction(args: SaveTransactionArgs): Promise<TransactionData> {
-      const { known = {}, scriptPubkeys = [], tx } = args
-      return await withLock(
-        lock,
-        async () => await writeTransaction(tx, scriptPubkeys, [], known)
-      )
+      const { tx } = await dataLayer.saveTransactionWithUtxos({
+        ...args,
+        utxos: []
+      })
+      return tx
     },
 
     async saveTransactionWithUtxos({
-      known = {},
-      scriptPubkeys = [],
-      tx,
-      utxos
+      droppedTxids,
+      removeUtxoIds: remove,
+      utxos: save,
+      ...transaction
     }) {
-      return await withLock(
+      const { balanceChanges, tx = transaction.tx } = await withLock(
         lock,
-        async () => await writeTransaction(tx, scriptPubkeys, utxos, known)
+        async () => await write({ droppedTxids, remove, save, transaction })
       )
+      return { balanceChanges, tx }
     },
 
-    async updateUtxos({ remove, save }) {
-      if (remove.length === 0 && save.length === 0) return
-      await db.batchWrite({
-        removeRows: remove.length > 0 ? [{ table: 'utxo', keys: remove }] : [],
-        putRows: save.length > 0 ? [{ table: 'utxo', rows: save }] : []
-      })
+    async updateUtxos(args) {
+      const { balanceChanges } = await withLock(
+        lock,
+        async () => await write(args)
+      )
+      return balanceChanges
     },
 
     numTransactions(): number {
@@ -889,15 +1046,7 @@ export async function makeDataLayer(
       })) as AddressData[]
     },
 
-    async fetchAddresses(
-      scriptPubkeys: string[]
-    ): Promise<Array<AddressData | undefined>> {
-      if (scriptPubkeys.length === 0) return []
-      const [result] = await db.getRows([
-        { table: 'address', keys: scriptPubkeys }
-      ])
-      return result.rows as Array<AddressData | undefined>
-    }
+    fetchAddresses
   }
   return dataLayer
 }

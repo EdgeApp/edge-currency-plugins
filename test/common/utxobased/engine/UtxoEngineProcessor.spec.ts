@@ -15,6 +15,7 @@ import {
 } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
 import { info as bitcoin } from '../../../../src/common/utxobased/info/bitcoin'
 import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
+import { ServerRefusalError } from '../../../../src/common/utxobased/network/ServerRefusalError'
 import { makeFailureReporter } from '../../../../src/util/failureReporter'
 import { testLog } from '../../../util/testLog'
 import { makeFakeIo, makeRecordingLog, makeWalletTables } from '../../../utils'
@@ -84,7 +85,7 @@ describe('pickNextTask with UTXOs to save', function () {
   })
 
   const makeCommon = (
-    updateUtxos: () => Promise<void>
+    updateUtxos: () => Promise<unknown[]>
   ): { common: CommonParams; lines: RecordedLine[] } => {
     const { log, lines } = makeRecordingLog()
     const fakeCommon = {
@@ -125,6 +126,7 @@ describe('pickNextTask with UTXOs to save', function () {
     let failures = 1
     const { common, lines } = makeCommon(async () => {
       if (failures-- > 0) throw new Error('disk full')
+      return []
     })
     const timers: Array<() => void> = []
     // The retry waits ten seconds, so the test holds the timer itself:
@@ -152,6 +154,7 @@ describe('pickNextTask with UTXOs to save', function () {
     let writes = 0
     const { common } = makeCommon(async () => {
       ++writes
+      return []
     })
     await common.utxoLock.acquireAsync()
     const task = pickNextTask(common, SERVER).next()
@@ -205,10 +208,23 @@ describe('pickNextTask with an answer from the server', function () {
           path: { ...PATH, addressIndex: 0 },
           scriptPubkey: 'script'
         }),
+        fetchTransactions: async () => [],
         fetchUtxos: async () => [],
+        fetchAddresses: async (scripts: string[]) =>
+          scripts.map(() => undefined),
+        mergeTransaction: async ({ tx }: { tx: object }) => tx,
         saveAddress: async () => undefined,
+        saveTransactionWithUtxos: async (args: {
+          removeUtxoIds: string[]
+          tx: object
+          utxos: Array<{ id: string }>
+        }) => {
+          saves.push({ remove: args.removeUtxoIds, save: args.utxos })
+          return { balanceChanges: [], tx: args.tx }
+        },
         updateUtxos: async (update: typeof saves[number]) => {
           saves.push(update)
+          return []
         },
         ...dataLayer
       },
@@ -315,6 +331,7 @@ describe('pickNextTask with an answer from the server', function () {
         saves.push(update)
         newer = newer ?? answerAddress(common, [coin('second')])
         await newer
+        return []
       }
     })
     await answerAddress(common, [])
@@ -587,17 +604,20 @@ describe('pickNextTask with an answer from the server', function () {
   })
 
   describe('about an unconfirmed transaction', function () {
-    const confirm = async (blockHeight: number): Promise<typeof saves> => {
+    const confirm = async (
+      blockHeight: number,
+      isStored: boolean = true
+    ): Promise<typeof saves> => {
       const { common, saves } = makeCommon({
+        fetchTransactions: async ({ txId }: { txId?: string }) =>
+          txId == null || !isStored
+            ? []
+            : [{ txid: txId, blockHeight: 0, inputs: [], outputs: [] }],
         fetchUtxos: async ({ utxoIds }: { utxoIds: string[] }) =>
           // Only the second output is the wallet's:
           utxoIds.map(id =>
             id === 'txid_1' ? { id, value: '1000', blockHeight: 0 } : undefined
-          ),
-        saveTransaction: async () => {
-          // The coins are what these tests check, and they come first:
-          throw new Error('stop here')
-        }
+          )
       })
       holdTimers()
       common.taskCache.transactionUpdateCache.txid = { processing: false }
@@ -640,6 +660,10 @@ describe('pickNextTask with an answer from the server', function () {
       ])
     })
 
+    it('saves nothing when a resync has deleted it', async function () {
+      expect(await confirm(800000, false)).to.deep.equal([])
+    })
+
     it('changes no other coin when it makes none', async function () {
       const walletId = Buffer.alloc(32, 0x55).toString('base64')
       const dataLayer = await makeDataLayer({
@@ -663,12 +687,22 @@ describe('pickNextTask with an answer from the server', function () {
         remove: [],
         save: [stored('parent'), stored('other')]
       })
-      const { common } = makeCommon({
-        ...dataLayer,
-        saveTransaction: async () => {
-          // The coins are what this test checks, and they come first:
-          throw new Error('stop here')
+      await dataLayer.saveTransaction({
+        tx: {
+          txid: 'txid',
+          hex: '',
+          blockHeight: 0,
+          date: 1,
+          fees: '10',
+          inputs: [],
+          outputs: [],
+          ourIns: [],
+          ourOuts: [],
+          ourAmount: '0'
         }
+      })
+      const { common } = makeCommon({
+        ...dataLayer
       })
       holdTimers()
       common.taskCache.transactionUpdateCache.txid = { processing: false }
@@ -685,6 +719,86 @@ describe('pickNextTask with an answer from the server', function () {
       }
       await task.next(response as never)
       expect(await dataLayer.fetchUtxos({})).to.deep.equal([stored('other')])
+    })
+
+    describe('that is stored as dropped', function () {
+      const makeDropped = (): ReturnType<typeof makeCommon> & {
+        ask: () => Promise<ReturnType<typeof pickNextTask>>
+        timers: ReturnType<typeof holdTimers>
+      } => {
+        const out = makeCommon({
+          fetchTransactions: async ({ txId }: { txId?: string }) =>
+            txId == null
+              ? []
+              : [{ txid: txId, blockHeight: -1, inputs: [], outputs: [] }],
+          saveTransactionWithUtxos: async () => {
+            throw new Error('disk full')
+          }
+        })
+        const timers = holdTimers()
+        const { transactionUpdateCache } = out.common.taskCache
+        return {
+          ...out,
+          timers,
+          async ask() {
+            // Queued as any other, and maybe dropped only after that:
+            transactionUpdateCache.txid = { processing: false }
+            const task = pickNextTask(out.common, SERVER)
+            await task.next()
+            return task
+          }
+        }
+      }
+
+      it('asks once when the server lacks it', async function () {
+        const { ask, common, lines, timers } = makeDropped()
+        let isKnownDropped: boolean | undefined
+        const query: unknown = (
+          _uri: string,
+          _txid: string,
+          isDropped?: boolean
+        ) => {
+          isKnownDropped = isDropped
+          return queryTask()
+        }
+        common.serverStates.transactionQueryTask = query as typeof common.serverStates.transactionQueryTask
+        const refused = await ask()
+        await refused.throw(new ServerRefusalError('Transaction not found'))
+        // This spares the score of the server:
+        expect(isKnownDropped).to.equal(true)
+        // Most servers do not know it, which is no failure:
+        expect(timers).to.deep.equal([])
+        expect(lines).to.deep.equal([])
+      })
+
+      it('asks again when the request fails', async function () {
+        const { ask, common, timers } = makeDropped()
+        const failed = await ask()
+        await failed.throw(new Error('Timeout for request getTransaction'))
+        expect(timers.map(({ ms }) => ms)).to.deep.equal([10000])
+        timers[0].callback()
+        expect(common.taskCache.transactionUpdateCache).to.deep.equal({
+          txid: { processing: false }
+        })
+      })
+
+      it('asks again when the answer cannot be saved', async function () {
+        const { ask, lines, timers } = makeDropped()
+        const answered = await ask()
+        const response: unknown = {
+          txid: 'txid',
+          hex: '',
+          blockHeight: 800000,
+          blockTime: 1700000000,
+          fees: '10',
+          vin: [],
+          vout: []
+        }
+        await answered.next(response as never)
+        expect(lines.length).to.equal(1)
+        expect(lines[0].text).to.include('disk full')
+        expect(timers.map(({ ms }) => ms)).to.deep.equal([10000])
+      })
     })
 
     it('changes nothing until it confirms', async function () {

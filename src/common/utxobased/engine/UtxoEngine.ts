@@ -63,7 +63,6 @@ import {
   UtxoTxOtherParams
 } from './types'
 import { findUnusableTxids } from './util/conflictingTxs'
-import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
@@ -915,57 +914,19 @@ export async function makeUtxoEngine(
     },
 
     async saveTx(edgeTx: EdgeTransaction): Promise<void> {
-      // As one piece of work, so a resync cannot clear the wallet partway:
-      await engineProcessor.runBeforeStop(async () => {
-        // If the transaction being saved replaces a transaction, update it.
-        const replacedTxid: string | undefined =
-          edgeTx.otherParams?.replacedTxid
-        if (replacedTxid != null) {
-          // Get the replaced transaction using the replacedTxid
-          const [rbfTx] = await dataLayer.fetchTransactions({
-            txId: replacedTxid
-          })
-          if (rbfTx != null) {
-            rbfTx.blockHeight = -1
-            await dataLayer.saveTransaction({
-              tx: rbfTx
-            })
-            const rbfEdgeTx = await toEdgeTransaction({
-              dataLayer,
-              pluginInfo,
-              tx: rbfTx,
-              walletId: walletInfo.id,
-              walletTools
-            })
-            emitter.emit(EngineEvent.TRANSACTIONS, [
-              { isNew: false, transaction: rbfEdgeTx }
-            ])
-          }
-        }
-
-        const tx = fromEdgeTransaction(edgeTx)
-
-        // Reconcile the wider UTXO set and emit the balance change, which is
-        // measured against the balance each address last reported.
-        await engineProcessor.processUtxos(async () => {
-          const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
-          // One write, so no crash can record a send without its change output:
-          await dataLayer.saveTransactionWithUtxos({
-            tx,
-            scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
-            utxos: ownUtxos,
-            known: {
-              feeRateUsed: edgeTx.feeRateUsed,
-              memos: edgeTx.memos,
-              ourReceiveAddresses: edgeTx.ourReceiveAddresses
-            }
-          })
-          return ownUtxos
-        })
-
-        const sweepKeyTicket = edgeTx.otherParams?.sweepKeyTicket
-        if (sweepKeyTicket != null) sweepKeyStore.remove(sweepKeyTicket)
+      const { ourScriptPubkeys, replacedTxid, sweepKeyTicket } =
+        edgeTx.otherParams ?? {}
+      await engineProcessor.saveSend({
+        known: {
+          feeRateUsed: edgeTx.feeRateUsed,
+          memos: edgeTx.memos,
+          ourReceiveAddresses: edgeTx.ourReceiveAddresses
+        },
+        replacedTxid,
+        scriptPubkeys: ourScriptPubkeys,
+        tx: fromEdgeTransaction(edgeTx)
       })
+      if (sweepKeyTicket != null) sweepKeyStore.remove(sweepKeyTicket)
     },
 
     async signMessage(

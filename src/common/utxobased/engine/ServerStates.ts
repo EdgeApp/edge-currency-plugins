@@ -104,9 +104,14 @@ export interface ServerStates {
     params: { lastQueriedBlockHeight: number; page: number }
   ) => WsTaskGenerator<AddressResponse>
 
+  /**
+   * Most servers rightly do not know a dropped transaction, so an error for one
+   * says nothing about the server, and leaves its score alone.
+   */
   transactionQueryTask: (
     serverUri: string,
-    txId: string
+    txId: string,
+    isDropped?: boolean
   ) => WsTaskGenerator<BlockbookTransaction>
 
   transactionSpecialQueryTask: (
@@ -1018,13 +1023,20 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
       )
     },
 
-    transactionQueryTask: function* (serverUri: string, txId: string) {
+    transactionQueryTask: function* (
+      serverUri: string,
+      txId: string,
+      isDropped = false
+    ) {
       const serverState = serverStatesCache[serverUri]
       if (serverState == null)
         throw new Error(
           `No blockbook connection with ${sanitizeServerUri(serverUri)}`
         )
 
+      if (isDropped) {
+        return yield* serverState.blockbook.transactionQueryTask(txId)
+      }
       return yield* withServerScoring(
         serverUri,
         (function* () {
