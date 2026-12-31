@@ -862,6 +862,27 @@ describe('overlapping sends', function () {
       return state
     }
 
+    /**
+     * Holds the next answer to this request about an address or a txid. It says
+     * what the server knew when it was asked.
+     */
+    const holdAnswer = (method: string, address: string): Gate => {
+      const { answer } = server
+      const gate = makeGate()
+      server.answer = (request, reply) => {
+        const data = answer?.(request, reply)
+        const { descriptor = request.params.txid } = request.params
+        if (request.method !== method || descriptor !== address) return data
+        server.answer = answer
+        gate
+          .wait()
+          .then(() => reply(data))
+          .catch(noOp)
+        return NO_ANSWER
+      }
+      return gate
+    }
+
     /** Leaves requests for coins open, so the wallet has only its own word. */
     const ignoreCoinRequests = (): void => {
       const { answer } = server
@@ -1273,6 +1294,37 @@ describe('overlapping sends', function () {
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
+    it('asks only about the addresses of a conflict', async function () {
+      const funds = makeCoins(3)
+      const [other] = makeFunds(210, [4])
+      const state = await syncWallet([...funds, other])
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+
+      // One page of history has the send, and one that is no part of this:
+      const { address } = walletTools.getAddress(receivePath(0))
+      const tx = fromEdgeTransaction(send)
+      state.coins.set(address, funds.slice(1))
+      state.minedHeight = 800001
+      state.history.set(address, [tx, other.tx])
+      const before = server.requests.length
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 800001) })
+      await waitFor(
+        'the replacement to go',
+        async () => (await storedHeight(replacement.txid)) === -1
+      )
+      await wakeEngine(state)
+      const asked = server.requests
+        .slice(before)
+        .filter(({ method }) => method === 'getAccountUtxo')
+        .map(({ params }) => params.descriptor)
+      const change = walletTools.getAddress(CHANGE_PATH)
+      expect(asked).to.include(change.address)
+      expect(asked).to.not.include(addressOf(other.coin.scriptPubkey))
+    })
+
     it('saves a send of a coin that a server lists again', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)
@@ -1386,6 +1438,91 @@ describe('overlapping sends', function () {
       expect(await storedHeight(second.txid)).to.equal(-1)
       await wakeEngine(state)
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
+    for (const isSaved of [true, false]) {
+      const title = isSaved ? 'a replaced send' : 'two unknown sends'
+      it(`keeps one of ${title} when two servers disagree`, async function () {
+        const funds = makeCoins(3)
+        const state = await syncWallet(funds)
+        const send = await makeSend(SEND_VALUE, [funds[0]])
+        if (isSaved) await engine.saveTx(send)
+        const rival = isSaved
+          ? await makeReplacement(send)
+          : await makeSend(SEND_VALUE + 1000, [funds[0]])
+        if (isSaved) await engine.saveTx(rival)
+        ignoreCoinRequests()
+
+        // One answer is from before a reorg, and the other from after it:
+        const { address } = walletTools.getAddress(receivePath(0))
+        const { address: laterAddress } = walletTools.getAddress(CHANGE_PATH)
+        state.history.set(address, [fromEdgeTransaction(send)])
+        state.history.set(laterAddress, [fromEdgeTransaction(rival)])
+        const tx = wireTx(funds[0].tx, 0)
+        const held = holdAnswer('getAccountInfo', address)
+        const heldLater = holdAnswer('getAccountInfo', laterAddress)
+        state.minedHeight = 800002
+        notify(state, 'subscribeAddresses', { address: laterAddress, tx })
+        await heldLater.reached
+        state.minedHeight = 800001
+        notify(state, 'subscribeAddresses', { address, tx })
+        await held.reached
+
+        held.release()
+        heldLater.release()
+        await waitFor(
+          'the later answer',
+          async () => (await storedHeight(rival.txid)) === 800002
+        )
+        await wakeEngine(state)
+        expect(await storedHeight(rival.txid)).to.equal(800002)
+        expect(await storedHeight(send.txid)).to.equal(-1)
+        expect(reports.get(rival.txid)?.blockHeight).to.equal(800002)
+        expect(reports.get(send.txid)?.blockHeight).to.equal(-1)
+      })
+    }
+
+    it('drops a send when a replacement from elsewhere confirms', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+
+      // Another device replaced it, and the server lists only that one:
+      const replacement = await makeReplacement(send)
+      const tx = fromEdgeTransaction(replacement)
+      const change = changeOf(replacement)
+      const { address } = walletTools.getAddress(receivePath(0))
+      const { address: changeAddress } = walletTools.getAddress(CHANGE_PATH)
+      state.txs.push(tx)
+      state.history.set(address, [tx])
+      state.coins.set(address, funds.slice(1))
+      state.coins.set(changeAddress, [
+        {
+          coin: {
+            ...sent,
+            id: change.id,
+            txid: replacement.txid,
+            vout: Number(change.id.split('_')[1]),
+            value: String(change.value)
+          }
+        }
+      ])
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
+      await waitFor(
+        'the replacement',
+        async () => (await storedHeight(replacement.txid)) === 0
+      )
+
+      mineBlock(state)
+      await waitFor(
+        'the send to go',
+        async () => (await storedHeight(send.txid)) === -1
+      )
+      expect(await storedHeight(replacement.txid)).to.equal(800001)
+      await wakeEngine(state)
+      await expectWallet([...funds.slice(1).map(fundCoin), change])
     })
 
     it('takes back the change of a replacement that came too late', async function () {
@@ -1557,6 +1694,55 @@ describe('overlapping sends', function () {
       const left = funds.filter(({ coin }) => !spent.includes(coin.id))
       expect(left.length).to.equal(1)
       await expectWallet([...left.map(fundCoin), changeOf(replacement)])
+    })
+
+    it('handles a conflict on a late page of a long history', async function () {
+      const PAGES = 12
+      const funds = makeCoins(2)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+
+      const { address } = walletTools.getAddress(receivePath(0))
+      const pages = makeFunds(150, [0]).map(fund => fund.tx)
+      for (let i = 1; i < PAGES; ++i) pages.push(makeNewCoin(150 + i).tx)
+      pages[PAGES - 2] = fromEdgeTransaction(send)
+      state.coins.set(address, funds.slice(1))
+      const { answer } = server
+      server.answer = (request, reply) => {
+        const { descriptor, page = 1 } = request.params
+        if (request.method !== 'getAccountInfo' || descriptor !== address) {
+          return answer?.(request, reply)
+        }
+        // Far enough apart that none is close to another:
+        const tx = wireTx(pages[page - 1], 800001 - 100 * page)
+        const info = accountInfo(address, [tx])
+        return { ...info, page, totalPages: PAGES }
+      }
+      // This reads the whole history, so no page may need it:
+      let fullReads = 0
+      const { getTxs } = txDatabase
+      txDatabase.getTxs = async query => {
+        ++fullReads
+        return await getTxs(query)
+      }
+      const tx = wireTx(pages[0], 0)
+      notify(state, 'subscribeAddresses', { address, tx })
+      const lastTxid = pages[PAGES - 1].txid
+      for (
+        let i = 0;
+        i < PAGES && (await storedHeight(lastTxid)) == null;
+        ++i
+      ) {
+        await wakeEngine(state)
+      }
+      expect(await storedHeight(lastTxid)).to.be.above(0)
+      expect(await storedHeight(send.txid)).to.be.above(0)
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
+      expect(fullReads).to.equal(0)
+      expect(reports.get(replacement.txid)?.blockHeight).to.equal(-1)
     })
 
     it('keeps the loser dropped when a server behind the block has it', async function () {

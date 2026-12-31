@@ -56,6 +56,7 @@ import {
   fetchOpenTxs,
   findConflictingTxs,
   findDroppedDescendants,
+  findPageConflicts,
   findReplacedTxs,
   findRivalTxs,
   findRulingOutTxs,
@@ -383,6 +384,7 @@ export function makeUtxoEngineProcessor(
     maxSeenTxBlockHeight: 0,
     seenTxCheckpoint,
     serverStates,
+    uncheckedPages: new Set(),
     walletFormats,
     lock,
     utxoLock,
@@ -1217,6 +1219,13 @@ interface CommonParams {
   maxSeenTxBlockHeight: number
   seenTxCheckpoint: (value?: string) => string | undefined
   serverStates: ServerStates
+  /**
+   * The confirmed transactions of each history page that is being saved, in
+   * the order of the answers. A page leaves when its own check starts, so an
+   * earlier page that is checked after that can still win over it. A new
+   * block settles that while it is near the two (`REORG_BLOCKS`).
+   */
+  uncheckedPages: Set<TransactionData[]>
   walletFormats: CurrencyFormat[]
   lock: AwaitLock
   /**
@@ -1870,6 +1879,7 @@ export async function* processAddressForTransactions(
 
   const scriptPubkey = common.walletTools.addressToScriptPubkey(address)
 
+  const confirmedTxs: TransactionData[] = []
   let isAsking = false
   try {
     const addressData = await common.dataLayer.fetchAddress(scriptPubkey)
@@ -1919,6 +1929,7 @@ export async function* processAddressForTransactions(
       seenTxCheckpoint != null ? parseInt(seenTxCheckpoint) : undefined
 
     // Process and save the address's transactions
+    common.uncheckedPages.add(confirmedTxs)
     for (const txResponse of transactions) {
       const tx = processTransactionResponse(common, { txResponse })
       // Two addresses of one transaction can be answered at the same time, and
@@ -1984,6 +1995,7 @@ export async function* processAddressForTransactions(
       })
       if (saved == null) continue
       const { isReported, isUnseen, processedTx } = saved
+      if (processedTx.blockHeight > 0) confirmedTxs.push(processedTx)
 
       // The report of a changed one went out with the change:
       if (!isReported) {
@@ -2018,6 +2030,24 @@ export async function* processAddressForTransactions(
           processing: false
         }
       }
+    }
+
+    // Once for the whole page, since a first sync has many. If this fails, the
+    // page is asked for again:
+    if (confirmedTxs.length > 0) {
+      await withCoinsAndTxs(common, async () => {
+        const pages = [...common.uncheckedPages]
+        const laterPages = pages.slice(pages.indexOf(confirmedTxs) + 1)
+        // Before the lock is free, so no other page leaves a conflict to this:
+        common.uncheckedPages.delete(confirmedTxs)
+        const { replaced, winners } = await findPageConflicts(
+          common.dataLayer,
+          confirmedTxs,
+          laterPages.flat()
+        )
+        if (replaced.replacedTxs.length === 0) return
+        await commitTxChange(common, { replaced, winners })
+      })
     }
 
     // Make sure to update the seenTxCheckpoint after processing the transactions
@@ -2074,6 +2104,8 @@ export async function* processAddressForTransactions(
       }
     })
     return false
+  } finally {
+    common.uncheckedPages.delete(confirmedTxs)
   }
 }
 

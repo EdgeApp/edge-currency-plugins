@@ -115,6 +115,7 @@ describe('pickNextTask with UTXOs to save', function () {
       },
       updateProgressRatio: async () => undefined,
       txLock: new AwaitLock(),
+      uncheckedPages: new Set(),
       utxoLock: new AwaitLock(),
       walletFormats: []
     }
@@ -258,6 +259,7 @@ describe('pickNextTask with an answer from the server', function () {
       },
       updateProgressRatio: async () => undefined,
       txLock: new AwaitLock(),
+      uncheckedPages: new Set(),
       utxoLock: new AwaitLock(),
       walletFormats: [],
       walletInfo: { id: 'wallet' },
