@@ -13,6 +13,7 @@ import { EdgeSpendInfo } from 'edge-core-js/types'
 import { asTxOptions } from '../../plugin/types'
 import { asUtxoSignatureFormat } from '../keymanager/types'
 import { Input, Output } from '../keymanager/utxopicker/types'
+import { SweepKeyTicket } from './util/makeSweepKeyStore'
 
 export interface UtxoInitOptions {
   nowNodesApiKey?: string
@@ -38,6 +39,8 @@ export interface UtxoTxOtherParams {
   edgeSpendInfo?: Omit<EdgeSpendInfo, 'privateKeys'>
   ourScriptPubkeys: string[]
   replacedTxid?: string
+  /** Unlocks the private keys the engine holds for a sweep */
+  sweepKeyTicket?: SweepKeyTicket
 }
 
 export type UtxoSignMessageOtherParams = ReturnType<
