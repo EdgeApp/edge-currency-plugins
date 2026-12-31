@@ -217,25 +217,6 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     // The stored cache would otherwise replace these settings:
     await loading
 
-    const isServerListMatching = (): boolean => {
-      const currentCustomServers = Object.keys(serverCache.customServers)
-      const newServers = new Set(newSettings.blockbookServers)
-      const existingServers = new Set(currentCustomServers)
-      if (newServers.size !== existingServers.size) return false
-      for (const server of newSettings.blockbookServers) {
-        if (!existingServers.has(server)) return false
-      }
-      return true
-    }
-
-    // If no changes to the user settings, then exit early
-    if (
-      newSettings.enableCustomServers === serverCache.enableCustomServers &&
-      isServerListMatching()
-    ) {
-      return
-    }
-
     // Force enableCustomServers to false server list is empty because
     // an empty server list would cause the wallets to never sync, and
     // this is unlikely the user's intention.
@@ -249,6 +230,27 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     const enableCustomServers =
       newSettings.enableCustomServers &&
       newSettings.blockbookServers.length !== 0
+
+    // The list only matters while it is in use:
+    const isServerListMatching = (): boolean => {
+      if (!enableCustomServers) return true
+      const currentCustomServers = Object.keys(serverCache.customServers)
+      const newServers = new Set(newSettings.blockbookServers)
+      const existingServers = new Set(currentCustomServers)
+      if (newServers.size !== existingServers.size) return false
+      for (const server of newSettings.blockbookServers) {
+        if (!existingServers.has(server)) return false
+      }
+      return true
+    }
+
+    // If the settings in effect do not change, then exit early
+    if (
+      enableCustomServers === serverCache.enableCustomServers &&
+      isServerListMatching()
+    ) {
+      return
+    }
 
     // Stop all engines and clear the server list:
     const enginesToBeStarted = []
