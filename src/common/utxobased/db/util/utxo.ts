@@ -15,8 +15,7 @@ export const utxoFromTransactionDataInput = async (
   const input = transactionData.inputs[inputIndex]
   const address = await dataLayer.fetchAddress(input.scriptPubkey)
 
-  if (address == null)
-    throw new Error(`Cannot find address for ${input.scriptPubkey}`)
+  if (address == null) throw new Error('Cannot find the address of an input')
   if (address.path == null)
     throw new Error(`Address has no derivation path information`)
 

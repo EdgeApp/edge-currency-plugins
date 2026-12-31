@@ -1215,7 +1215,7 @@ describe('DataLayer atomic writes', () => {
     const dataLayer = await makeDataLayer({
       txDatabase,
       log: Object.assign(() => {}, testLog, {
-        error: (...args: unknown[]) => errors.push(args[0])
+        error: (...args: unknown[]) => errors.push(args)
       }),
       walletId,
       pluginId: 'bitcoin'
@@ -1233,7 +1233,9 @@ describe('DataLayer atomic writes', () => {
       [{ txid: 'tx1', doc: '{"txid":"tx1"}' }] as any[]
     const [unread] = await dataLayer.fetchTransactions({ txId: 'tx1' })
     expect(unread).eql(undefined)
-    expect(errors).eql(['DataLayer: cannot read stored transaction tx1:'])
+    expect(errors).eql([
+      ['DataLayer: cannot read stored transaction tx1: blockHeight is damaged']
+    ])
     await dataLayer.saveTransaction({ tx: tx(7), scriptPubkeys })
 
     txDatabase.runSql = runSql
