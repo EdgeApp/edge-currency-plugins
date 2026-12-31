@@ -63,3 +63,16 @@ export default class AwaitLock {
     }
   }
 }
+
+/** Runs `work` while holding the lock, and releases it however that ends. */
+export const withLock = async <T>(
+  lock: AwaitLock,
+  work: () => Promise<T>
+): Promise<T> => {
+  await lock.acquireAsync()
+  try {
+    return await work()
+  } finally {
+    lock.release()
+  }
+}

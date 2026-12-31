@@ -1,7 +1,7 @@
 import { asMaybe } from 'cleaners'
 import { EdgeLog, EdgePluginStore, EdgeTableSpec } from 'edge-core-js/types'
 
-import AwaitLock from '../utxobased/engine/await-lock'
+import AwaitLock, { withLock } from '../utxobased/engine/await-lock'
 import {
   asServerInfo,
   ServerCache,
@@ -80,14 +80,6 @@ export function makePluginStore(
   // A save compares against `stored` and replaces it afterwards, so the
   // server calls run one at a time:
   const serverLock = new AwaitLock()
-  const withServerLock = async <T>(work: () => Promise<T>): Promise<T> => {
-    await serverLock.acquireAsync()
-    try {
-      return await work()
-    } finally {
-      serverLock.release()
-    }
-  }
 
   const loadServerCache = async (): Promise<ServerCache | undefined> => {
     await ready()
@@ -200,15 +192,15 @@ export function makePluginStore(
     },
 
     async loadServerCache() {
-      return await withServerLock(loadServerCache)
+      return await withLock(serverLock, loadServerCache)
     },
 
     async saveServerCache(serverCache) {
-      await withServerLock(async () => await saveServerCache(serverCache))
+      await withLock(serverLock, async () => await saveServerCache(serverCache))
     },
 
     async clearServerCache() {
-      await withServerLock(clearServerCache)
+      await withLock(serverLock, clearServerCache)
     }
   }
 }

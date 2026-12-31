@@ -2,7 +2,7 @@ import { add } from 'biggystring'
 import { EdgeLog, EdgeTableKeys, EdgeTxDatabase } from 'edge-core-js/types'
 
 import { WALLET_META_KEY } from '../utxobased/db/DataLayer'
-import AwaitLock from '../utxobased/engine/await-lock'
+import AwaitLock, { withLock } from '../utxobased/engine/await-lock'
 import { EngineEmitter, EngineEvent } from './EngineEmitter'
 import { asLocalWalletMetadata, LocalWalletMetadata } from './types'
 import { removeItem } from './utils'
@@ -35,21 +35,13 @@ export const makeMetadata = async (
   // Every change to the cache is followed by a write of the whole row, so two
   // changes at once could store the older one last:
   const lock = new AwaitLock()
-  const withLock = async <T>(work: () => Promise<T>): Promise<T> => {
-    await lock.acquireAsync()
-    try {
-      return await work()
-    } finally {
-      lock.release()
-    }
-  }
 
   const instance: Metadata = {
     get state() {
       return cache
     },
     clear: async removeRows => {
-      await withLock(async () => {
+      await withLock(lock, async () => {
         const data = makeEmptyMetadata()
         await db.batchWrite({
           removeRows,
@@ -80,7 +72,7 @@ export const makeMetadata = async (
       currencyCode: string,
       addressBalanceChanges: Array<{ scriptPubkey: string; balance: string }>
     ) => {
-      await withLock(async () => {
+      await withLock(lock, async () => {
         addressBalanceChanges.forEach(({ scriptPubkey, balance }) => {
           if (balance === '0') {
             removeItem(cache.addressBalances, scriptPubkey)
@@ -99,7 +91,7 @@ export const makeMetadata = async (
   emitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
     async (_uri: string, height: number) => {
-      await withLock(async () => {
+      await withLock(lock, async () => {
         if (height <= cache.lastSeenBlockHeight) return
         cache.lastSeenBlockHeight = height
         await setMetadata(cache)
