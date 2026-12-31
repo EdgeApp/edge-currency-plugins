@@ -196,6 +196,8 @@ describe('overlapping sends', function () {
   let txDatabase: EdgeTxDatabase
   let dataLayer: DataLayer
   let synced = false
+  /** Every sync ratio the engine reported */
+  const syncRatios: number[] = []
   // The last report the engine made of each transaction:
   const reports = new Map<string, EdgeTransaction>()
 
@@ -234,6 +236,7 @@ describe('overlapping sends', function () {
     server.answer = undefined
     server.requests.length = 0
     reports.clear()
+    syncRatios.length = 0
   })
 
   after(async function () {
@@ -320,6 +323,7 @@ describe('overlapping sends', function () {
         callbacks: {
           ...callbacks,
           onAddressesChecked(ratio) {
+            syncRatios.push(ratio)
             if (ratio === 1) synced = true
           },
           onTransactions(events) {
@@ -349,6 +353,7 @@ describe('overlapping sends', function () {
 
   /** Loads the wallet with these coins already synced to its database. */
   const loadWallet = async (funds: Fund[]): Promise<void> => {
+    synced = false
     txDatabase = await makeMemoryTxDatabase({
       walletId: WALLET_DATABASE_ID,
       pluginId: 'bitcoin'
@@ -882,6 +887,38 @@ describe('overlapping sends', function () {
     const mineBlock = (state: ServerState): void => {
       state.minedHeight = 800001
       notify(state, 'subscribeNewBlock', { height: 800001, hash: '' })
+    }
+
+    for (const restarts of [false, true]) {
+      const title = restarts ? 'starts again' : 'pauses'
+      it(`reports no progress for an answer it is saving when it ${title}`, async function () {
+        const funds = makeCoins(1)
+        await loadWallet(funds)
+        const { address } = walletTools.getAddress(receivePath(0))
+        server.answer = ({ method, params }) => {
+          if (method !== 'getAccountUtxo') return
+          return params.descriptor === address ? funds.map(wireCoin) : []
+        }
+        // The other answers about coins wait for this one:
+        const held = holdWrite(txDatabase, storesCoin(funds[0].coin.id))
+        await engine.startEngine()
+        await held.reached
+        await waitFor('the histories', () => Math.max(...syncRatios) > 0.45)
+        await snooze(300)
+
+        // The next sync, if there is one, gets no answers:
+        server.answer = () => NO_ANSWER
+        const before = [...syncRatios]
+        const stopping = engine.killEngine()
+        const starting = restarts ? engine.startEngine() : undefined
+        await snooze(50)
+        held.release()
+        await stopping
+        await starting
+        await snooze(300)
+        expect(syncRatios).to.deep.equal(before)
+        expect(synced).to.equal(false)
+      })
     }
 
     // The answer still lists the coin the send spends:

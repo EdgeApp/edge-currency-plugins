@@ -219,6 +219,10 @@ export function makeUtxoEngineProcessor(
     scriptPubkey: string,
     process: AddressProcess
   ): Promise<void> => {
+    // Work that a stop waits for is not progress. The next sync starts over,
+    // and cannot begin until that work is done:
+    if (stopped) return
+
     const progress = progressByScriptPubkey.get(scriptPubkey) ?? {
       txs: false,
       utxos: false
