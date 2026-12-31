@@ -1118,6 +1118,33 @@ describe('overlapping sends', function () {
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
+    it('saves a replacement while the send it replaces confirms', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+
+      // The confirmation has removed the coin, but is not stored yet:
+      state.txs.push(fromEdgeTransaction(send))
+      const held = holdWrite(txDatabase, ({ removeRows = [] }) =>
+        removeRows.some(
+          ({ keys, table }) =>
+            table === 'utxo' && keys.some(key => key === funds[0].coin.id)
+        )
+      )
+      mineBlock(state)
+      await held.reached
+      const save = engine.saveTx(replacement)
+      await snooze(50)
+      held.release()
+      await save
+
+      expect(await storedHeight(send.txid)).to.equal(800001)
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
     it('takes back the change of a replacement that came too late', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)

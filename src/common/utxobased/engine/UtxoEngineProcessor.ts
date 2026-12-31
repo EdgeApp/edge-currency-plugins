@@ -1421,20 +1421,22 @@ async function* processTransactionsSpecificUpdate(
       txId
     )
     isAnswered = true
-    // Grab tx to update it
-    const txs = await common.dataLayer.fetchTransactions({ txId })
-    let tx = txs[0]
-    if (tx == null) return true
+    // Another save must not come in between, or this would undo it:
+    const processedTx = await withLock(common.txLock, async () => {
+      // Grab tx to update it
+      const txs = await common.dataLayer.fetchTransactions({ txId })
+      let tx = txs[0]
+      if (tx == null) return
 
-    if (common.pluginInfo.engineInfo.txSpecificHandling != null) {
-      // Do coin-specific things to it
-      tx = common.pluginInfo.engineInfo.txSpecificHandling(tx, txResponse)
-    }
+      if (common.pluginInfo.engineInfo.txSpecificHandling != null) {
+        // Do coin-specific things to it
+        tx = common.pluginInfo.engineInfo.txSpecificHandling(tx, txResponse)
+      }
 
-    // Process and save new tx
-    const processedTx = await common.dataLayer.saveTransaction({
-      tx
+      // Process and save new tx
+      return await common.dataLayer.saveTransaction({ tx })
     })
+    if (processedTx == null) return true
 
     const edgeTx = await toEdgeTransaction({
       dataLayer: common.dataLayer,
@@ -1487,29 +1489,34 @@ async function* processCheckTransactionConfirmation(
     if (txResponse.blockHeight < 1) return false
     // Create new tx from raw tx
     const tx = processTransactionResponse(common, { txResponse })
-    // Remove the coins the transaction spends, and move the coins it creates
-    // to its height:
-    await withLock(common.utxoLock, async () => {
-      const utxos = await common.dataLayer.fetchUtxos({
-        utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
-      })
-      const save: UtxoData[] = []
-      for (const utxo of utxos) {
-        if (utxo != null) save.push({ ...utxo, blockHeight: tx.blockHeight })
-      }
-      await common.dataLayer.updateUtxos({
-        remove: tx.inputs.map(input => `${input.txId}_${input.outputIndex}`),
-        save
-      })
-      common.sendLog.add({
-        droppedTxids: [],
-        scriptPubkeys: listScriptPubkeys([tx])
-      })
-    })
-    // Process and save new tx
+    // Remove the coins the transaction spends, move the coins it creates to its
+    // height, and store it, all before a send can change any of them:
     const processedTx = await withLock(
-      common.txLock,
-      async () => await common.dataLayer.saveTransaction({ tx })
+      common.utxoLock,
+      async () =>
+        await withLock(common.txLock, async () => {
+          const utxos = await common.dataLayer.fetchUtxos({
+            utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
+          })
+          const save: UtxoData[] = []
+          for (const utxo of utxos) {
+            if (utxo != null) {
+              save.push({ ...utxo, blockHeight: tx.blockHeight })
+            }
+          }
+          await common.dataLayer.updateUtxos({
+            remove: tx.inputs.map(
+              input => `${input.txId}_${input.outputIndex}`
+            ),
+            save
+          })
+          common.sendLog.add({
+            droppedTxids: [],
+            scriptPubkeys: listScriptPubkeys([tx])
+          })
+          // Process and save new tx
+          return await common.dataLayer.saveTransaction({ tx })
+        })
     )
 
     const edgeTx = await toEdgeTransaction({
