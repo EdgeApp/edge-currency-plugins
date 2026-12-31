@@ -726,6 +726,44 @@ describe('own-spend guards in the engine', function () {
       }
     })
 
+    it('drops the send that an accelerated one replaces', async function () {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      await dataLayer.updateUtxos({ remove: [], save: [ownUtxo()] })
+      const events: EdgeTransactionEvent[] = []
+      const engine = await makeEngine(txDatabase, testLog, {
+        onTransactions: reported => events.push(...reported)
+      })
+      await engine.addGapLimitAddresses([])
+      const memos: EdgeMemo[] = [{ type: 'text', value: 'rent' }]
+      const sent = makeSentTx(
+        recordFromHex(await makeOwnSpendHex(), [ownInput])
+      )
+      await engine.saveTx({ ...sent, memos })
+      if (engine.accelerate == null) throw new Error('accelerate is missing')
+      const replacement = await engine.accelerate(sent)
+      if (replacement == null) throw new Error('expected a replacement')
+      events.length = 0
+
+      const txid = 'ab'.repeat(32)
+      await engine.saveTx({ ...replacement, txid })
+
+      const report = events.find(
+        ({ transaction }) => transaction.txid === sent.txid
+      )
+      expect(report?.isNew).to.equal(false)
+      expect(report?.transaction.blockHeight).to.equal(-1)
+      expect(report?.transaction.memos.map(memo => memo.value)).to.deep.equal([
+        'rent'
+      ])
+      const [dropped] = await txDatabase.getTxs({ txids: [sent.txid] })
+      expect(dropped.blockHeight).to.equal(-1)
+      expect(dropped.memos.map(memo => memo.value)).to.deep.equal(['rent'])
+      const [saved] = await txDatabase.getTxs({ txids: [txid] })
+      expect(saved.blockHeight).to.equal(0)
+      await engine.killEngine()
+    })
+
     it('reconciles the coins of one send at a time', async function () {
       const txDatabase = await makeWalletDatabase()
       const dataLayer = await openDataLayer(txDatabase)
