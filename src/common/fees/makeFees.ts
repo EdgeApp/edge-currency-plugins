@@ -15,6 +15,7 @@ import { removeUndefined } from '../../util/filterUndefined'
 import { makeResponseError } from '../../util/responseError'
 import { sanitizeServerUri } from '../../util/sanitizeServerUri'
 import { INFO_SERVER_URI } from '../constants'
+import { makePeriodicTask } from '../periodicTask'
 import { PluginStore } from '../plugin/pluginStore'
 import { asFeeInfo, FeeInfo, PluginInfo } from '../plugin/types'
 import { calcMinerFeePerByte } from './calcMinerFeePerByte'
@@ -57,18 +58,10 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
     })
   // The last time the fees were updated
   let timestamp = 0
-  let vendorIntervalId: NodeJS.Timeout | undefined
   // Counts the starts and stops, so a start can tell that it was superseded:
   let generation = 0
 
-  const clearVendorInterval = (): void => {
-    if (vendorIntervalId != null) clearInterval(vendorIntervalId)
-    vendorIntervalId = undefined
-  }
-
   const updateVendorFees = async (): Promise<void> => {
-    if (Date.now() - timestamp <= engineInfo.feeUpdateInterval) return
-
     const vendorFees = await fetchFeesFromVendor({
       ...common,
       mempoolSpaceFeeInfoServer: engineInfo.mempoolSpaceFeeInfoServer
@@ -84,6 +77,14 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
     })
   }
 
+  const vendorTask = makePeriodicTask(
+    updateVendorFees,
+    engineInfo.feeUpdateInterval,
+    (error: unknown) => {
+      reportFailure('Fees: cannot update the vendor fees', error)
+    }
+  )
+
   return {
     async start(): Promise<void> {
       const startGeneration = ++generation
@@ -93,19 +94,17 @@ export const makeFees = async (config: MakeFeesConfig): Promise<Fees> => {
         cleaner: asMaybe(asFeeInfo(feeInfo), null)
       })
       Object.assign(feeInfo, edgeFees)
-      await updateVendorFees()
+      // A wallet that restarts soon after an update can use the same fees:
+      if (Date.now() - timestamp > engineInfo.feeUpdateInterval) {
+        await updateVendorFees()
+      }
       if (generation !== startGeneration) return
-      clearVendorInterval()
-      vendorIntervalId = setInterval(() => {
-        updateVendorFees().catch((error: unknown) => {
-          reportFailure('Fees: cannot update the vendor fees', error)
-        })
-      }, engineInfo.feeUpdateInterval)
+      vendorTask.start()
     },
 
     stop(): void {
       ++generation
-      clearVendorInterval()
+      vendorTask.stop()
     },
 
     async clearCache(): Promise<void> {
