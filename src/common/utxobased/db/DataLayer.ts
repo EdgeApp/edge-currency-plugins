@@ -557,6 +557,8 @@ export async function makeDataLayer(
     */
     if (address.path != null && existingAddress.path == null) {
       existingAddress.path = address.path
+      // Derived along with the path, and needed wherever the path is used:
+      existingAddress.redeemScript ??= address.redeemScript
     }
 
     if (address.used && !existingAddress.used) {

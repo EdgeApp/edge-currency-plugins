@@ -519,8 +519,12 @@ function repairAddresses(
       // A branch that cannot derive one index cannot derive the rest:
       if (derived == null) break
       const row = byScript.get(derived.scriptPubkey)
-      if (row == null) addresses.push(derived)
-      else row.path = path
+      if (row == null) {
+        addresses.push(derived)
+      } else {
+        row.path = path
+        row.redeemScript ??= derived.redeemScript
+      }
     }
   }
 }
