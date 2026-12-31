@@ -964,6 +964,177 @@ describe('DataLayer atomic writes', () => {
     expect(ids).eql(['old'])
   })
 
+  describe('when a send is dropped', () => {
+    const makeStored = async (): Promise<{
+      dataLayer: DataLayer
+      txDatabase: EdgeTxDatabase
+    }> => {
+      const walletId = Buffer.alloc(32, 0x11).toString('base64')
+      const opts = { walletId, pluginId: 'bitcoin' }
+      const txDatabase = await makeWalletTables(opts)
+      const dataLayer = await makeDataLayer({
+        ...opts,
+        txDatabase,
+        log: testLog
+      })
+      for (const txid of ['dropped', 'gone']) {
+        await dataLayer.saveTransaction({
+          // Such as Dash's InstantSend lock, which the core trusts over a
+          // height:
+          tx: { ...makeTx(txid), blockHeight: 0, confirmations: 'confirmed' }
+        })
+      }
+      return { dataLayer, txDatabase }
+    }
+
+    it('clears its height and its status', async () => {
+      const { dataLayer, txDatabase } = await makeStored()
+      await dataLayer.updateUtxos({
+        droppedTxids: ['dropped'],
+        remove: [],
+        save: []
+      })
+      const [saved] = await dataLayer.fetchTransactions({ txId: 'dropped' })
+      expect(saved?.blockHeight).eql(-1)
+      expect(saved?.confirmations).eql(undefined)
+      const [edgeTx] = await txDatabase.getTxs({ txids: ['dropped'] })
+      expect(edgeTx.confirmations).not.eql('confirmed')
+      const [other] = await dataLayer.fetchTransactions({ txId: 'gone' })
+      expect(other?.blockHeight).eql(0)
+    })
+
+    it('saves the replacement in the same write', async () => {
+      const { dataLayer, txDatabase } = await makeStored()
+      const { batchWrite } = txDatabase
+      const save = async (): Promise<unknown> =>
+        await dataLayer.saveTransactionWithUtxos({
+          droppedTxids: ['dropped'],
+          tx: makeTx('replacement'),
+          utxos: []
+        })
+      txDatabase.batchWrite = async () => {
+        throw new Error('disk full')
+      }
+      expect(await save().catch(String)).eql('Error: disk full')
+      const [before] = await dataLayer.fetchTransactions({ txId: 'dropped' })
+      expect(before?.blockHeight).eql(0)
+
+      txDatabase.batchWrite = batchWrite
+      await save()
+      const [after] = await dataLayer.fetchTransactions({ txId: 'dropped' })
+      expect(after?.blockHeight).eql(-1)
+    })
+
+    it('saves the rest when a resync deletes it first', async () => {
+      const { dataLayer, txDatabase } = await makeStored()
+      const { batchWrite } = txDatabase
+      txDatabase.batchWrite = async ops => {
+        txDatabase.batchWrite = batchWrite
+        // The core does this before it tells the engine:
+        await txDatabase.runSql`
+          DELETE FROM ${txDatabase.tx_chain} WHERE txid = ${'gone'}`
+        await batchWrite(ops)
+      }
+      await dataLayer.saveTransactionWithUtxos({
+        droppedTxids: ['dropped', 'gone'],
+        tx: makeTx('replacement'),
+        utxos: []
+      })
+      const heights: Array<number | undefined> = []
+      for (const txId of ['replacement', 'dropped', 'gone']) {
+        const [tx] = await dataLayer.fetchTransactions({ txId })
+        heights.push(tx?.blockHeight)
+      }
+      expect(heights).eql([makeTx('replacement').blockHeight, -1, undefined])
+    })
+
+    for (const isLate of [false, true]) {
+      const title = isLate ? 'during' : 'before'
+      it(`keeps what is ours when a resync deletes a row ${title} its save`, async () => {
+        const { dataLayer, txDatabase } = await makeStored()
+        const tx: TransactionData = {
+          ...makeTx('confirmed'),
+          blockHeight: 0,
+          inputs: [],
+          outputs: [{ n: 0, scriptPubkey: 'ours', amount: '5' }]
+        }
+        const memos = [{ type: 'text' as const, value: 'rent' }]
+        await dataLayer.saveTransaction({
+          tx,
+          known: { memos },
+          scriptPubkeys: ['ours']
+        })
+        const [storedTx] = await dataLayer.fetchTransactions({
+          txId: 'confirmed'
+        })
+        const deleteRow = async (): Promise<void> => {
+          await txDatabase.runSql`
+            DELETE FROM ${txDatabase.tx_chain} WHERE txid = ${'confirmed'}`
+        }
+        const { batchWrite } = txDatabase
+        if (isLate) {
+          txDatabase.batchWrite = async ops => {
+            txDatabase.batchWrite = batchWrite
+            await deleteRow()
+            await batchWrite(ops)
+          }
+        } else {
+          await deleteRow()
+        }
+
+        // A server's report does not say what is ours:
+        await dataLayer.saveTransactionWithUtxos({
+          storedTx: isLate ? undefined : storedTx,
+          tx: { ...tx, blockHeight: 7, ourIns: [], ourOuts: [] },
+          utxos: []
+        })
+        const [saved] = await dataLayer.fetchTransactions({ txId: 'confirmed' })
+        expect(saved?.blockHeight).eql(7)
+        expect(saved?.ourAmount).eql('5')
+        expect(saved?.ourOuts).eql(['0'])
+        expect(saved?.memos?.map(memo => memo.value)).eql(['rent'])
+      })
+    }
+  })
+
+  it('updates the balance in the write that changes the coins', async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const opts = { walletId, pluginId: 'bitcoin' }
+    const txDatabase = await makeWalletTables(opts)
+    const dataLayer = await makeDataLayer({ ...opts, txDatabase, log: testLog })
+    await dataLayer.saveAddress({
+      scriptPubkey: 'script',
+      used: false,
+      lastQueriedBlockHeight: 0,
+      lastQuery: 0,
+      lastTouched: 0
+    })
+    const coin = (id: string, value: string, spent = false): UtxoData => ({
+      ...makeUtxo(id),
+      scriptPubkey: 'script',
+      spent,
+      value
+    })
+    let writes = 0
+    const { batchWrite } = txDatabase
+    txDatabase.batchWrite = async ops => {
+      ++writes
+      await batchWrite(ops)
+    }
+    const added = await dataLayer.updateUtxos({
+      remove: [],
+      save: [coin('a', '5'), coin('b', '7'), coin('c', '9', true)]
+    })
+    expect(added).eql([{ scriptPubkey: 'script', balance: '12' }])
+    const removed = await dataLayer.updateUtxos({ remove: ['a'], save: [] })
+    expect(removed).eql([{ scriptPubkey: 'script', balance: '7' }])
+    expect(writes).eql(2)
+    const address = await dataLayer.fetchAddress('script')
+    expect(address?.balance).eql('7')
+    // Nothing to tell when nothing changes:
+    expect(await dataLayer.updateUtxos({ remove: ['c'], save: [] })).eql([])
+  })
+
   it('keeps what a send knew when the network reports it', async () => {
     const txDatabase = await makeWalletTables({
       walletId: Buffer.alloc(32, 0x11).toString('base64'),

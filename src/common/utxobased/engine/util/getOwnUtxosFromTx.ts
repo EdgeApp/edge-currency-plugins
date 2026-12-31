@@ -6,8 +6,8 @@ import { BIP43PurposeTypeEnum } from '../../keymanager/keymanager'
 import { getScriptTypeFromPurposeType, pathToPurposeType } from '../utils'
 
 /**
- * The wallet's coins that one of its own sends spends and creates, as they
- * should be stored.
+ * The wallet's coins that a pending or saved transaction spends and creates, as
+ * they should be stored.
  *
  * The caller holds the UTXO lock until they are, or another send could change
  * the same coins in between.
@@ -57,6 +57,7 @@ export const getOwnUtxosFromTx = async (
     const address = outputAddresses[i]
     if (address != null) {
       const id = outputUtxoIds[i]
+      const storedUtxo = storedUtxos.get(id)
       const path = address.path
       if (path != null) {
         const redeemScript = address.redeemScript
@@ -79,10 +80,11 @@ export const getOwnUtxosFromTx = async (
           script,
           redeemScript,
           scriptType,
-          blockHeight: tx.blockHeight,
-          // A later send can have spent it already. Only a server's answer
-          // makes a spent coin spendable again:
-          spent: storedUtxos.get(id)?.spent ?? false
+          // A server can have reported the coin already:
+          blockHeight: Math.max(tx.blockHeight, storedUtxo?.blockHeight ?? 0),
+          // A later send can have spent it already, so this never makes a spent
+          // coin spendable again:
+          spent: storedUtxo?.spent ?? false
         }
         ownUtxos.push(utxo)
       }

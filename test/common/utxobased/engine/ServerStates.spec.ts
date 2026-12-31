@@ -88,9 +88,12 @@ const makeFakeHttp = (behaviors: { [uri: string]: HttpBehavior }): FakeHttp => {
 }
 
 const quarantined: string[] = []
+const scoredDown: string[] = []
 const fakePluginState = ({
   serverScoreUp: () => {},
-  serverScoreDown: () => {},
+  serverScoreDown: (uri: string) => {
+    scoredDown.push(uri)
+  },
   getLocalServers: () => [],
   quarantineServer: (uri: string) => {
     quarantined.push(uri)
@@ -102,6 +105,7 @@ const fakePluginState = ({
 
 const resetFakePluginState = (): void => {
   quarantined.length = 0
+  scoredDown.length = 0
   fakePluginState.shareServerProbe = makeShareServerProbe()
 }
 
@@ -425,12 +429,22 @@ describe('ServerStates.broadcastTx', function () {
                 })
               )
               break
+            case 'getTransaction':
+              ws.send(
+                JSON.stringify({
+                  id: data.id,
+                  data: {
+                    error: { message: `Transaction '${TXID}' not found` }
+                  }
+                })
+              )
+              break
             case 'sendTransaction':
               if (sendTransactionReply === 'refuse') {
                 ws.send(
                   JSON.stringify({
                     id: data.id,
-                    error: { message: 'Blockbook Error: -26: dust' }
+                    data: { error: { message: '-26: dust' } }
                   })
                 )
               }
@@ -451,6 +465,32 @@ describe('ServerStates.broadcastTx', function () {
       serverStates.stop()
       await new Promise<void>(resolve => websocketServer.close(() => resolve()))
     })
+
+    for (const isDropped of [false, true]) {
+      const title = isDropped ? 'keeps the score of' : 'scores down'
+      const kind = isDropped ? 'a dropped' : 'a pending'
+      it(`${title} a server that does not know ${kind} transaction`, async () => {
+        resetFakePluginState()
+        serverStates = makeTestServerStates(makeFakeHttp({}), [])
+        let hasAsked = false
+        let answer = ''
+        serverStates.setPickNextTaskCB(async function* (uri) {
+          if (hasAsked) return false
+          hasAsked = true
+          try {
+            yield* serverStates.transactionQueryTask(uri, TXID, isDropped)
+          } catch (error: unknown) {
+            answer = String(error)
+          }
+          return true
+        })
+        serverStates.setServerList([WS_URI])
+        serverStates.refillServers()
+        await waitFor(() => answer !== '')
+        expect(answer).to.include('not found')
+        expect(scoredDown).to.deep.equal(isDropped ? [] : [WS_URI])
+      })
+    }
 
     it('rejects instead of hanging when the socket refuses and there is no HTTP server', async () => {
       sendTransactionReply = 'refuse'
