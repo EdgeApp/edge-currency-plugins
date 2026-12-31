@@ -87,10 +87,11 @@ export async function makeUtxoEngine(
     io,
     pluginState
   } = config
-  // The engine's storage is the transaction database. `legacyDisklet` is
-  // read-only, and reaches exactly two places: the one-shot baselet import,
-  // and the resync that deletes what it imported from. The extended private
-  // keys stay out of the database: they are cached on the encrypted disklet.
+  // The engine's storage is the transaction database. `legacyDisklet` can be
+  // read and deleted from but not written, and reaches exactly two places: the
+  // one-shot baselet import, which deletes the files once their rows are in,
+  // and the resync, which deletes any that are left. The extended private keys
+  // stay out of the database: they are cached on the encrypted disklet.
   const {
     legacyDisklet,
     log,
@@ -988,7 +989,8 @@ export async function makeUtxoEngine(
       if (privateKey == null)
         throw new Error('Cannot sign a message for a read-only wallet')
 
-      // Derive the xprivs on the fly, since we do not persist them
+      // Read the xprivs from the cache on the encrypted disklet, or derive and
+      // cache them. They are never stored in the database:
       const xprivKeys = await fetchOrDeriveXprivFromKeys({
         privateKey,
         walletLocalEncryptedDisklet,
@@ -1020,7 +1022,8 @@ export async function makeUtxoEngine(
       if (privateKey == null)
         throw new Error('Cannot sign a transaction for a read-only wallet')
 
-      // Derive the xprivs on the fly, since we do not persist them
+      // Read the xprivs from the cache on the encrypted disklet, or derive and
+      // cache them. They are never stored in the database:
       const xprivKeys = await fetchOrDeriveXprivFromKeys({
         privateKey,
         walletLocalEncryptedDisklet,
