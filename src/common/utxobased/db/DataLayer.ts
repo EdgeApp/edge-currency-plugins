@@ -154,6 +154,22 @@ export type KnownTxFields = Partial<
   Pick<EdgeTx, 'feeRateUsed' | 'memos' | 'ourReceiveAddresses'>
 >
 
+/** The years SQLite can read a date in, 0000 through 9999, as seconds. */
+export const MIN_TX_DATE = Date.parse('0000-01-01T00:00:00Z') / 1000
+export const MAX_TX_DATE = Date.parse('9999-12-31T23:59:59Z') / 1000
+
+/**
+ * A chain can report any number as a date, and one bad date must not lose the
+ * transaction: a date the database could not read moves to the nearest one it
+ * can, and a missing one becomes the epoch.
+ */
+const toStorableDate = (seconds: number): string => {
+  const safe = isNaN(seconds)
+    ? 0
+    : Math.min(Math.max(seconds, MIN_TX_DATE), MAX_TX_DATE)
+  return new Date(safe * 1000).toISOString()
+}
+
 /**
  * The two halves a transaction is stored as: the part of an `EdgeTx` this
  * plugin knows, and the chain detail it keeps beside it.
@@ -163,7 +179,7 @@ export const splitTransactionRows = (
 ): { patch: ChainTxFields; detail: TxDetail } => ({
   patch: {
     txid: tx.txid,
-    date: new Date(tx.date * 1000).toISOString(),
+    date: toStorableDate(tx.date),
     blockHeight: tx.blockHeight,
     isSend: bs.lt(tx.ourAmount, '0'),
     nativeAmounts: new Map([[CHAIN, tx.ourAmount]]),

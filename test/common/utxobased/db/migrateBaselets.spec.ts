@@ -678,7 +678,8 @@ describe('migrateBaselets', function () {
       'a fee the core rejects': { ...tx(9), fees: '1.5' },
       'an amount the core rejects': { ...tx(9), ourAmount: '1.5' },
       'an output that is not there': { ...tx(9), ourOuts: ['4'] },
-      'a date out of range': { ...tx(9), date: 1e20 }
+      'a date out of range': { ...tx(9), date: 1e20 },
+      'a date in the year 10000': { ...tx(9), date: 253402300800 }
     }
     for (const name of Object.keys(damage)) {
       const files = makeMemoryDisklet()

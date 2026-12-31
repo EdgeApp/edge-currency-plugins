@@ -1076,6 +1076,25 @@ describe('DataLayer atomic writes', () => {
     expect(saved?.balance).eql('5')
   })
 
+  it('saves a transaction with a date the database cannot read', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    const last = Date.parse('9999-12-31T23:59:59Z') / 1000
+    const first = Date.parse('0000-01-01T00:00:00Z') / 1000
+    const cases: Array<[number, number]> = [
+      [last, last],
+      [last + 1, last],
+      [1e20, last],
+      [first - 1, first],
+      [NaN, 0]
+    ]
+    for (const [date, saved] of cases) {
+      const txid = `tx${date}`
+      await dataLayer.saveTransaction({ tx: { ...makeTx(txid), date } })
+      const [tx] = await dataLayer.fetchTransactions({ txId: txid })
+      expect(tx?.date, txid).eql(saved)
+    }
+  })
+
   it('returns every transaction of a long history', async function () {
     this.timeout(20000)
     const dataLayer = await makeFreshDataLayer()
