@@ -691,6 +691,46 @@ describe('pickNextTask with an answer from the server', function () {
       expect(await dataLayer.fetchUtxos({})).to.deep.equal([stored('other')])
     })
 
+    it('asks again about a dropped one only when its answer cannot be saved', async function () {
+      const { common, lines } = makeCommon({
+        saveTransaction: async () => {
+          throw new Error('disk full')
+        }
+      })
+      const timers = holdTimers()
+      const { transactionUpdateCache } = common.taskCache
+      const ask = async (): Promise<ReturnType<typeof pickNextTask>> => {
+        transactionUpdateCache.txid = { isDropped: true, processing: false }
+        const task = pickNextTask(common, SERVER)
+        await task.next()
+        return task
+      }
+
+      // Most servers do not know it, which is no failure:
+      const refused = await ask()
+      await refused.throw(new Error('Transaction not found'))
+      expect(timers).to.deep.equal([])
+      expect(lines).to.deep.equal([])
+
+      const answered = await ask()
+      const response: unknown = {
+        txid: 'txid',
+        hex: '',
+        blockHeight: 800000,
+        blockTime: 1700000000,
+        fees: '10',
+        vin: [],
+        vout: []
+      }
+      await answered.next(response as never)
+      expect(lines.length).to.equal(1)
+      expect(timers.map(({ ms }) => ms)).to.deep.equal([10000])
+      timers[0].callback()
+      expect(transactionUpdateCache).to.deep.equal({
+        txid: { isDropped: true, processing: false }
+      })
+    })
+
     it('changes nothing until it confirms', async function () {
       expect(await confirm(0)).to.deep.equal([])
       expect(await confirm(-1)).to.deep.equal([])

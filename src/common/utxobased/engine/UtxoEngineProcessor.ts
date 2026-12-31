@@ -1579,12 +1579,14 @@ async function* processCheckTransactionConfirmation(
   }
 ): WsTaskAsyncGenerator<TransactionResponse> {
   const { isDropped = false, serverState, serverUri, txId } = args
+  let isAnswered = false
 
   try {
     const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
       serverUri,
       txId
     )
+    isAnswered = true
     // check if blockbook tx is still not confirmed, if so, don't change anything
     if (txResponse.blockHeight < 1) return false
     // Create new tx from raw tx
@@ -1644,7 +1646,7 @@ async function* processCheckTransactionConfirmation(
 
     return true
   } catch (error: unknown) {
-    if (isDropped) return false
+    if (isDropped && !isAnswered) return false
     common.reportFailure('Processor: cannot confirm a transaction', error)
     // Delay putting the transaction back into the cache to avoid thrashing
     // on dropped transactions. 10 seconds is a reasonable compromise between
@@ -1653,6 +1655,7 @@ async function* processCheckTransactionConfirmation(
       common,
       () => {
         common.taskCache.transactionUpdateCache[txId] = {
+          isDropped,
           processing: false
         }
       },
