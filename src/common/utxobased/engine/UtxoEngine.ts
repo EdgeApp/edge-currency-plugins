@@ -62,6 +62,7 @@ import {
   UtxoTxOtherParams
 } from './types'
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
+import { getReleasedInputs, getReplacedUtxos } from './util/getReplacedUtxos'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
@@ -914,38 +915,27 @@ export async function makeUtxoEngine(
     async saveTx(edgeTx: EdgeTransaction): Promise<void> {
       // As one piece of work, so a resync cannot clear the wallet partway:
       await engineProcessor.runBeforeStop(async () => {
-        // If the transaction being saved replaces a transaction, update it.
+        const tx = fromEdgeTransaction(edgeTx)
         const replacedTxid: string | undefined =
           edgeTx.otherParams?.replacedTxid
-        if (replacedTxid != null) {
-          // Get the replaced transaction using the replacedTxid
-          const [rbfTx] = await dataLayer.fetchTransactions({
-            txId: replacedTxid
-          })
-          if (rbfTx != null) {
-            rbfTx.blockHeight = -1
-            await dataLayer.saveTransaction({
-              tx: rbfTx
-            })
-            const rbfEdgeTx = await toEdgeTransaction({
-              dataLayer,
-              pluginInfo,
-              tx: rbfTx,
-              walletId: walletInfo.id,
-              walletTools
-            })
-            emitter.emit(EngineEvent.TRANSACTIONS, [
-              { isNew: false, transaction: rbfEdgeTx }
-            ])
-          }
-        }
-
-        const tx = fromEdgeTransaction(edgeTx)
+        const [replacedTx] =
+          replacedTxid == null
+            ? []
+            : await dataLayer.fetchTransactions({ txId: replacedTxid })
+        // Saving the same replacement again must not free coins that a later
+        // send has spent:
+        const isNewReplacement =
+          replacedTx != null && replacedTx.blockHeight !== -1
 
         // Reconcile the wider UTXO set and emit the balance change, which is
         // measured against the balance each address last reported.
         await engineProcessor.processUtxos(async () => {
           const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
+          if (replacedTx != null && isNewReplacement) {
+            ownUtxos.push(
+              ...(await getReplacedUtxos(dataLayer, replacedTx, tx))
+            )
+          }
           // One write, so no crash can record a send without its change output:
           await dataLayer.saveTransactionWithUtxos({
             tx,
@@ -959,6 +949,27 @@ export async function makeUtxoEngine(
           })
           return ownUtxos
         })
+
+        // If the transaction being saved replaces a transaction, update it.
+        if (replacedTx != null) {
+          replacedTx.blockHeight = -1
+          await dataLayer.saveTransaction({ tx: replacedTx })
+          const replacedEdgeTx = await toEdgeTransaction({
+            dataLayer,
+            pluginInfo,
+            tx: replacedTx,
+            walletId: walletInfo.id,
+            walletTools
+          })
+          emitter.emit(EngineEvent.TRANSACTIONS, [
+            { isNew: false, transaction: replacedEdgeTx }
+          ])
+          // A server's answer can have removed the freed coins already, and no
+          // server reports a change to an address the replacement leaves out:
+          await engineProcessor.queryUtxos(
+            getReleasedInputs(replacedTx, tx).map(input => input.scriptPubkey)
+          )
+        }
 
         const sweepKeyTicket = edgeTx.otherParams?.sweepKeyTicket
         if (sweepKeyTicket != null) sweepKeyStore.remove(sweepKeyTicket)

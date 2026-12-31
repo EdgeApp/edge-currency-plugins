@@ -528,6 +528,35 @@ describe('overlapping sends', function () {
     await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
   })
 
+  it('swaps the coins of a send for those of its replacement', async function () {
+    const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+    const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]
+    await loadWallet(funds)
+    // This needs both small coins:
+    const send = await makeSend(1.5 * COIN_VALUE, funds.slice(0, 2))
+    await engine.saveTx(send)
+    await expectWallet([fundCoin(large), changeOf(send)])
+
+    const unsigned = await engine.accelerate?.(send)
+    if (unsigned == null) throw new Error('No replacement')
+    const replacement = await engine.signTx(unsigned, keys)
+    await engine.saveTx(replacement)
+
+    // The large coin takes the place of a small one, which is free again:
+    const spent = inputIds(replacement)
+    const left = funds.filter(({ coin }) => !spent.includes(coin.id))
+    expect(spent).to.include(large.coin.id)
+    expect(left.length).to.equal(1)
+    await expectWallet([...left.map(fundCoin), changeOf(replacement)])
+
+    // A later send spends the free coin, and saving the replacement again does
+    // not bring it back:
+    const later = await makeSend(SEND_VALUE, left)
+    await engine.saveTx(later)
+    await engine.saveTx(replacement)
+    await expectWallet([changeOf(later), changeOf(replacement)])
+  })
+
   describe('with a server', function () {
     interface ServerState {
       /** What the server lists as unspent, per address */
@@ -606,7 +635,7 @@ describe('overlapping sends', function () {
       synced = false
       await engine.startEngine()
       await waitFor('the wallet to sync', () => synced)
-      expect(balance()).to.equal(funds.length * COIN_VALUE)
+      expect(balance()).to.equal(totalOf(funds))
       return state
     }
 
@@ -632,6 +661,19 @@ describe('overlapping sends', function () {
       notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
     }
 
+    /**
+     * The engine looks for work after every message, but can do so before it
+     * has queued the coins in an answer, so this sends it a few more.
+     */
+    const wakeEngine = async (state: ServerState): Promise<void> => {
+      const { address } = walletTools.getAddress(receivePath(5))
+      for (let i = 0; i < 4; ++i) {
+        const tx = wireTx(state.txs[0], 0)
+        notify(state, 'subscribeAddresses', { address, tx })
+        await snooze(300)
+      }
+    }
+
     /** Changes the coins, and gives the engine time to act on the answer */
     const answer = async (state: ServerState, funds: Fund[]): Promise<void> => {
       const before = server.requests.length
@@ -641,14 +683,7 @@ describe('overlapping sends', function () {
           .slice(before)
           .some(({ method }) => method === 'getAccountUtxo')
       )
-      // The engine looks for work after every message, but can do so before it
-      // has queued the coins in this answer, so send a few more:
-      const { address } = walletTools.getAddress(receivePath(5))
-      for (let i = 0; i < 4; ++i) {
-        const tx = wireTx(funds[0].tx, 0)
-        notify(state, 'subscribeAddresses', { address, tx })
-        await snooze(300)
-      }
+      await wakeEngine(state)
     }
 
     const mineBlock = (state: ServerState): void => {
@@ -741,6 +776,52 @@ describe('overlapping sends', function () {
       // The next answer agrees with the stored coins:
       await answer(state, funds.slice(1))
       await expectWallet([...funds.slice(1).map(fundCoin), change])
+    })
+
+    it('asks for the coins that a replacement frees', async function () {
+      const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+      const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]
+      const state = await syncWallet(funds)
+      const send = await makeSend(1.5 * COIN_VALUE, funds.slice(0, 2))
+      await engine.saveTx(send)
+
+      // The server sees the send, so the wallet drops the coins it spends:
+      const addresses = [0, 2].map(
+        index => walletTools.getAddress(receivePath(index)).address
+      )
+      for (const address of addresses) {
+        state.coins.set(address, [])
+        notify(state, 'subscribeAddresses', {
+          address,
+          tx: wireTx(large.tx, 0)
+        })
+      }
+      await waitFor('the spent coins to go', async () => {
+        const ids = funds.slice(0, 2).map(fund => fund.coin.id)
+        const coins = await dataLayer.fetchUtxos({ utxoIds: ids })
+        return coins.every(coin => coin == null)
+      })
+
+      // The server lists the freed coin again, but does not say so:
+      const unsigned = await engine.accelerate?.(send)
+      if (unsigned == null) throw new Error('No replacement')
+      const replacement = await engine.signTx(unsigned, keys)
+      const spent = inputIds(replacement)
+      const left = funds.filter(({ coin }) => !spent.includes(coin.id))
+      expect(left.length).to.equal(1)
+      addresses.forEach((address, i) => {
+        state.coins.set(
+          address,
+          left.filter(fund => fund === funds[i])
+        )
+      })
+      await engine.saveTx(replacement)
+
+      await wakeEngine(state)
+      await waitFor('the freed coin', async () =>
+        (await spendableCoins()).includes(left[0].coin.id)
+      )
+      await expectWallet([...left.map(fundCoin), changeOf(replacement)])
     })
   })
 })

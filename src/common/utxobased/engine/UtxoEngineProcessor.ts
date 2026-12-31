@@ -90,6 +90,9 @@ export interface UtxoEngineProcessor {
    */
   processUtxos: (saveUtxos: () => Promise<UtxoData[]>) => Promise<void>
 
+  /** Asks a server again for the coins of these addresses of the wallet's. */
+  queryUtxos: (scriptPubkeys: string[]) => Promise<void>
+
   /**
    * Runs work that writes to the wallet's database, and makes `stop` wait for
    * all of it, including the time between its writes.
@@ -754,6 +757,23 @@ export function makeUtxoEngineProcessor(
         }
       })
       await trackWork(work)
+    },
+
+    async queryUtxos(scriptPubkeys) {
+      for (const addressData of await dataLayer.fetchAddresses(scriptPubkeys)) {
+        if (addressData?.path == null) continue
+        const { address } = walletTools.scriptPubkeyToAddress({
+          changePath: addressData.path,
+          scriptPubkey: addressData.scriptPubkey
+        })
+        // The next start asks about every address of a stopped processor:
+        const state = taskCache.addressSubscribeCache[address]
+        if (state == null) continue
+        taskCache.addressForUtxosCache[address] = {
+          processing: false,
+          path: state.path
+        }
+      }
     },
 
     async runBeforeStop<T>(work: () => Promise<T>): Promise<T> {
