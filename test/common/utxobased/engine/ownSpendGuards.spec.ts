@@ -26,6 +26,7 @@ import {
 } from '../../../../src/common/plugin/types'
 import {
   DataLayer,
+  dataLayerTables,
   makeDataLayer,
   WALLET_META_KEY
 } from '../../../../src/common/utxobased/db/DataLayer'
@@ -61,7 +62,8 @@ import {
   makeFakeNativeIo,
   makeMemoryPluginStore,
   makeReadOnlyDisklet,
-  makeRecordingLog
+  makeRecordingLog,
+  makeWalletTables
 } from '../../../utils'
 
 const ECPair = ECPairFactory(secp256k1)
@@ -949,6 +951,24 @@ describe('own-spend guards in the engine', function () {
       return { files, txDatabase }
     }
 
+    /** Another database with the same rows, which costs no derivation. */
+    const copyWallet = async (
+      txDatabase: EdgeTxDatabase
+    ): Promise<EdgeTxDatabase> => {
+      const copy = await makeWalletTables({
+        walletId: WALLET_DATABASE_ID,
+        pluginId: 'bitcoin'
+      })
+      const putRows = await Promise.all(
+        Object.keys(dataLayerTables.tables).map(async table => ({
+          table,
+          rows: await txDatabase.findRows(table, {})
+        }))
+      )
+      await copy.batchWrite({ putRows, saveTxs: await txDatabase.getTxs() })
+      return copy
+    }
+
     const expectEmpty = async (txDatabase: EdgeTxDatabase): Promise<void> => {
       const dataLayer = await openDataLayer(txDatabase)
       expect(await dataLayer.fetchAddress(OLD_SCRIPT)).to.equal(undefined)
@@ -1016,33 +1036,29 @@ describe('own-spend guards in the engine', function () {
     })
 
     it('never keeps a balance without the addresses it adds up', async function () {
+      const { txDatabase: usedDatabase } = await makeUsedWallet()
+      // What the wallet's one address adds up to:
+      await usedDatabase.putRows([
+        {
+          table: 'meta',
+          rows: [
+            {
+              id: WALLET_META_KEY,
+              balance: '5',
+              addressBalances: { [OLD_SCRIPT]: '5' },
+              lastSeenBlockHeight: 500
+            }
+          ]
+        }
+      ])
       // The write that clears both, then each delete that follows it:
       for (const failAt of [0, 1, 2, 3]) {
-        const { files, txDatabase } = await makeUsedWallet()
-        // What the wallet's one address adds up to:
-        await txDatabase.putRows([
-          {
-            table: 'meta',
-            rows: [
-              {
-                id: WALLET_META_KEY,
-                balance: '5',
-                addressBalances: { [OLD_SCRIPT]: '5' },
-                lastSeenBlockHeight: 500
-              }
-            ]
-          }
-        ])
+        const txDatabase = await copyWallet(usedDatabase)
         const balances: string[] = []
-        const engine = await makeEngine(
-          txDatabase,
-          testLog,
-          {
-            onBalanceChanged: (_code, balance) => balances.push(balance),
-            onTokenBalanceChanged: (_tokenId, balance) => balances.push(balance)
-          },
-          files
-        )
+        const engine = await makeEngine(txDatabase, testLog, {
+          onBalanceChanged: (_code, balance) => balances.push(balance),
+          onTokenBalanceChanged: (_tokenId, balance) => balances.push(balance)
+        })
         const readBalance = async (): Promise<string> => {
           const [{ rows }] = await txDatabase.getRows([
             { table: 'meta', keys: [WALLET_META_KEY] }
