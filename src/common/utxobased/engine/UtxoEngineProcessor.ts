@@ -65,10 +65,12 @@ import {
   findStoredRivals,
   getReplacedUtxos,
   isLive,
+  listScriptPubkeys,
   NO_REPLACED_TXS,
   ReplacedTxs
 } from './util/conflictingTxs'
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
+import { makeSendLog, SendLog } from './util/sendLog'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
   getFormatSupportedBranches,
@@ -108,7 +110,8 @@ export interface UtxoEngineProcessor {
    * Saves one of the wallet's own sends, with its coins, the balance of each
    * address that they change, and the end of any send that it replaces, and
    * reports what it dropped. It reports the send itself too, if that is stored
-   * in another state than the core has it in, such as dropped or in a block.
+   * in another state than the core has it in, such as dropped or in a block. No
+   * server's answer from before it can undo it.
    *
    * This only rejects if nothing is stored. A `stop` waits for all of it.
    */
@@ -385,6 +388,7 @@ export function makeUtxoEngineProcessor(
     log,
     maxSeenTxBlockHeight: 0,
     seenTxCheckpoint,
+    sendLog: makeSendLog(),
     serverStates,
     uncheckedPages: new Set(),
     walletFormats,
@@ -871,7 +875,7 @@ const commitTxChange = async (
   common: CommonParams,
   change: TxChange
 ): Promise<TransactionData | undefined> => {
-  const { dataLayer, emitter } = common
+  const { dataLayer, emitter, sendLog } = common
   const {
     isKnown = false,
     questions,
@@ -965,6 +969,16 @@ const commitTxChange = async (
     savedTx = saved.tx
   }
 
+  if (save?.tx.blockHeight === -1) droppedTxids.push(save.tx.txid)
+  const changedTxs = [...replacedTxs, ...rivals]
+  if (save != null) changedTxs.push(...winners)
+  sendLog.add({
+    droppedTxids,
+    scriptPubkeys: [
+      ...listScriptPubkeys(changedTxs),
+      ...balanceChanges.map(change => change.scriptPubkey)
+    ]
+  })
   emitBalanceChanges(common, balanceChanges)
   for (const report of reports) emitter.emit(EngineEvent.TRANSACTIONS, [report])
   askServers()
@@ -1232,6 +1246,7 @@ interface CommonParams {
   log: EdgeLog
   maxSeenTxBlockHeight: number
   seenTxCheckpoint: (value?: string) => string | undefined
+  sendLog: SendLog
   serverStates: ServerStates
   /**
    * The confirmed transactions of each history page that is being saved, in
@@ -1285,6 +1300,10 @@ interface AddressSubscribeCache {
 interface DataLayerUtxoCacheItem {
   processing: boolean
   full: boolean
+  address: string
+  /** The time in the send log when the server was asked */
+  askedAt: number
+  path: ChangePath
   requiredCount: number
   utxos: UtxoData[]
 }
@@ -1485,12 +1504,28 @@ export async function* pickNextTask(
       if (!cacheItem.processing && cacheItem.full) {
         cacheItem.processing = true
         try {
-          await withLock(common.utxoLock, async () => {
+          const isSaved = await withLock(common.utxoLock, async () => {
+            // The server may not have known of a send saved since it was asked:
+            if (common.sendLog.hasNewCoins(scriptPubkey, cacheItem.askedAt)) {
+              return false
+            }
             await processDataLayerUtxos(common, {
               scriptPubkey,
               utxos: cacheItem.utxos
             })
+            return true
           })
+          if (!isSaved) {
+            // A newer answer can have come while this waited for the lock:
+            if (dataLayerUtxoCache[scriptPubkey] === cacheItem) {
+              removeItem(dataLayerUtxoCache, scriptPubkey)
+              addressForUtxosCache[cacheItem.address] = {
+                processing: false,
+                path: cacheItem.path
+              }
+            }
+            continue
+          }
           // Only an answer is progress. A send can be saved with no sync under
           // way. This follows the lookahead, as in processAddressForTransactions:
           await common.updateProgressRatio(scriptPubkey, 'utxos')
@@ -1771,18 +1806,21 @@ async function* processTransactionsSpecificUpdate(
 
 /**
  * Makes a dropped transaction pending again, now that a server has it. It stays
- * dropped beside a pending rival, since either can confirm, and beside a
- * confirmed one, since it cannot confirm any more.
+ * dropped beside a pending rival, since either can confirm, beside a confirmed
+ * one, since it cannot confirm any more, and if it was dropped since the server
+ * was asked.
  */
 const restoreDroppedTx = async (
   common: CommonParams,
-  tx: TransactionData
+  args: { askedAt: number; tx: TransactionData }
 ): Promise<void> => {
-  const { dataLayer } = common
+  const { askedAt, tx } = args
+  const { dataLayer, sendLog } = common
 
   await withCoinsAndTxs(common, async () => {
     const [storedTx] = await dataLayer.fetchTransactions({ txId: tx.txid })
     if (storedTx?.blockHeight !== -1) return
+    if (sendLog.hasDropped(tx.txid, askedAt)) return
     const rivals = await findStoredRivals(dataLayer, storedTx)
     if (rivals.confirmedRivals.length > 0 || rivals.hasPending) return
     await changeTx(common, { storedTx, tx })
@@ -1828,6 +1866,7 @@ async function* processCheckTransactionConfirmation(
     // Read now, since it can have been dropped after it was queued:
     const [storedTx] = await common.dataLayer.fetchTransactions({ txId })
     isDropped = storedTx?.blockHeight === -1
+    const askedAt = common.sendLog.now()
     const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
       serverUri,
       txId,
@@ -1838,7 +1877,7 @@ async function* processCheckTransactionConfirmation(
     // Create new tx from raw tx
     const tx = processTransactionResponse(common, { txResponse })
     if (tx.blockHeight < 1) {
-      await restoreDroppedTx(common, tx)
+      await restoreDroppedTx(common, { askedAt, tx })
       return false
     }
     await saveConfirmedTx(common, tx)
@@ -1916,6 +1955,7 @@ export async function* processAddressForTransactions(
         : addressData.lastQueriedBlockHeight
 
     isAsking = true
+    const askedAt = common.sendLog.now()
     const addressResponse = yield* common.serverStates.addressQueryTask(
       serverUri,
       address,
@@ -1953,14 +1993,21 @@ export async function* processAddressForTransactions(
           txId: txResponse.txid
         })
 
-        // An answer that lists a dropped transaction brings it back, unless a
-        // block has a rival, so that it cannot confirm:
+        // The server may not have known of a replacement saved since it was
+        // asked. A later answer that lists the transaction brings it back,
+        // unless a block has a rival, so that it cannot confirm:
         if (tx.blockHeight === 0 && existingTx?.blockHeight !== 0) {
           const rivals = await findStoredRivals(
             common.dataLayer,
             existingTx ?? tx
           )
           if (rivals.confirmedRivals.length > 0) return undefined
+          if (
+            existingTx?.blockHeight === -1 &&
+            common.sendLog.hasDropped(tx.txid, askedAt)
+          ) {
+            return undefined
+          }
         }
 
         // An unconfirmed transaction that spends from this wallet, seen for the
@@ -2240,6 +2287,7 @@ async function* processAddressForUtxos(
   } = common.taskCache
   let isAnswered = false
   try {
+    const askedAt = common.sendLog.now()
     const utxos: AddressUtxosResponse = yield* common.serverStates.utxoListQueryTask(
       serverUri,
       address
@@ -2255,6 +2303,9 @@ async function* processAddressForUtxos(
     const answer: DataLayerUtxoCacheItem = {
       processing: false,
       full: utxos.length === 0,
+      address,
+      askedAt,
+      path: cacheItem.path,
       requiredCount: utxos.length,
       utxos: []
     }

@@ -36,6 +36,7 @@ import {
   UtxoData
 } from '../../../../src/common/utxobased/db/types'
 import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
+import { makeSendLog } from '../../../../src/common/utxobased/engine/util/sendLog'
 import { processAddressForTransactions } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
 import {
   makeUtxoWalletTools,
@@ -1761,6 +1762,7 @@ describe('own-spend guards in the engine', function () {
         taskCache: { addressForTransactionsCache: {} },
         electrumHistoryAddresses: new Set(),
         lock: new AwaitLock(),
+        sendLog: makeSendLog(),
         txLock: new AwaitLock(),
         uncheckedPages: new Set(),
         utxoLock: new AwaitLock(),
