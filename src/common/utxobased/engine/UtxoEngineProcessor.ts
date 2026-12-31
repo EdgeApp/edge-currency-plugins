@@ -1362,20 +1362,22 @@ async function* processTransactionsSpecificUpdate(
       txId
     )
     isAnswered = true
-    // Grab tx to update it
-    const txs = await common.dataLayer.fetchTransactions({ txId })
-    let tx = txs[0]
-    if (tx == null) return true
+    // Another save must not come in between, or this would undo it:
+    const processedTx = await withLock(common.txLock, async () => {
+      // Grab tx to update it
+      const txs = await common.dataLayer.fetchTransactions({ txId })
+      let tx = txs[0]
+      if (tx == null) return
 
-    if (common.pluginInfo.engineInfo.txSpecificHandling != null) {
-      // Do coin-specific things to it
-      tx = common.pluginInfo.engineInfo.txSpecificHandling(tx, txResponse)
-    }
+      if (common.pluginInfo.engineInfo.txSpecificHandling != null) {
+        // Do coin-specific things to it
+        tx = common.pluginInfo.engineInfo.txSpecificHandling(tx, txResponse)
+      }
 
-    // Process and save new tx
-    const processedTx = await common.dataLayer.saveTransaction({
-      tx
+      // Process and save new tx
+      return await common.dataLayer.saveTransaction({ tx })
     })
+    if (processedTx == null) return true
 
     const edgeTx = await toEdgeTransaction({
       dataLayer: common.dataLayer,

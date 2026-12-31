@@ -113,6 +113,7 @@ describe('pickNextTask with UTXOs to save', function () {
         transactionUpdateCache: {}
       },
       updateProgressRatio: async () => undefined,
+      txLock: new AwaitLock(),
       utxoLock: new AwaitLock(),
       walletFormats: []
     }
@@ -240,6 +241,7 @@ describe('pickNextTask with an answer from the server', function () {
         transactionUpdateCache: {}
       },
       updateProgressRatio: async () => undefined,
+      txLock: new AwaitLock(),
       utxoLock: new AwaitLock(),
       walletFormats: [],
       walletInfo: { id: 'wallet' },
@@ -559,6 +561,29 @@ describe('pickNextTask with an answer from the server', function () {
     await task.next(({} as unknown) as never)
     expect(transactionSpecificUpdateCache).to.deep.equal({})
     expect(timers.map(({ ms }) => ms)).to.deep.equal([10000])
+  })
+
+  it('waits for another save before it updates a transaction', async function () {
+    let reads = 0
+    const { common } = makeCommon({
+      fetchTransactions: async () => {
+        ++reads
+        return []
+      }
+    })
+    const { transactionSpecificUpdateCache } = common.taskCache
+    transactionSpecificUpdateCache.txid = { processing: false }
+    const task = pickNextTask(common, SERVER)
+    await task.next()
+
+    // Reading any earlier could write an old height back:
+    await common.txLock.acquireAsync()
+    const update = task.next(({} as unknown) as never)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(reads).to.equal(0)
+    common.txLock.release()
+    await update
+    expect(reads).to.equal(1)
   })
 
   describe('about an unconfirmed transaction', function () {
