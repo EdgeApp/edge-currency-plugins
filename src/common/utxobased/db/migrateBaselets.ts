@@ -175,7 +175,7 @@ export async function migrateBaselets(
     throw error
   }
 
-  const stored = (await db.findRows('address', {})) as AddressData[]
+  const stored = await readStoredAddresses(db, contents.skipped)
   repairAddresses(contents, stored, opts.walletTools)
   matchBalances(contents, stored)
   const txItems = makeTxItems(contents, opts)
@@ -212,6 +212,33 @@ export async function migrateBaselets(
   }
 
   await deleteImportedFiles(opts)
+}
+
+/**
+ * The address rows an interrupted import left, with any the engine has added.
+ *
+ * A damaged one is removed, so it cannot hold on to a path or to the place of
+ * the row a file has for the same script. The engine derives it again.
+ */
+async function readStoredAddresses(
+  db: EdgeTxDatabase,
+  skipped: string[]
+): Promise<AddressData[]> {
+  const out: AddressData[] = []
+  const damaged: string[] = []
+  for (const raw of await db.findRows('address', {})) {
+    try {
+      out.push(asAddressData(raw))
+    } catch (error: unknown) {
+      const { scriptPubkey } = asObject({ scriptPubkey: asString })(raw)
+      damaged.push(scriptPubkey)
+      skipped.push(`stored address ${scriptPubkey}: ${String(error)}`)
+    }
+  }
+  if (damaged.length > 0) {
+    await db.removeRows([{ table: 'address', keys: damaged }])
+  }
+  return out
 }
 
 /** Deletes every legacy file, so no later import can read it. */
