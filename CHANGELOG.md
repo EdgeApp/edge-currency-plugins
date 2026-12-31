@@ -9,6 +9,8 @@
 - fixed: An interrupted send or fee bump no longer loses UTXOs
 - fixed: Address sync no longer overwrites a newer balance with an older one
 - fixed: Child-pays-for-parent spends find the outputs of the parent
+- fixed: Saving a send no longer fails when the wallet pauses before its first sync ends
+- fixed: A wallet that pauses during its sync no longer reports that sync as complete
 - changed: The engine holds the keys of a sweep itself until the sweep is saved
 
 ## 3.18.1 (2026-12-26)

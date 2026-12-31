@@ -199,6 +199,10 @@ export function makeUtxoEngineProcessor(
     scriptPubkey: string,
     process: AddressProcess
   ): Promise<void> => {
+    // Work that a stop waits for is not progress. The next sync starts over,
+    // and cannot begin until that work is done:
+    if (stopped) return
+
     const progress = progressByScriptPubkey.get(scriptPubkey) ?? {
       txs: false,
       utxos: false
@@ -1123,6 +1127,9 @@ export async function* pickNextTask(
               utxos: cacheItem.utxos
             })
           })
+          // Only an answer is progress. A send can be saved with no sync under
+          // way. This follows the lookahead, as in processAddressForTransactions:
+          await common.updateProgressRatio(scriptPubkey, 'utxos')
         } catch (error: unknown) {
           common.reportFailure(
             "Processor: cannot save an address's UTXOs",
@@ -1950,11 +1957,7 @@ const processDataLayerUtxos = async (
     })
   }
 
-  // Extend the lookahead first, as in processAddressForTransactions:
   await setLookAhead(common)
-
-  // Update the progress now that the UTXOs for an address have been processed
-  await common.updateProgressRatio(scriptPubkey, 'utxos')
 }
 
 /**
