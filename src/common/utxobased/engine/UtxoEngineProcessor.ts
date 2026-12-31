@@ -53,11 +53,13 @@ import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
 import {
+  fetchConfirmedTxs,
   fetchOpenTxs,
   findConflictingTxs,
   findDroppedDescendants,
   findPageConflicts,
   findReplacedTxs,
+  findRevivableTxs,
   findRivalTxs,
   findRulingOutTxs,
   findStoredRivals,
@@ -421,21 +423,33 @@ export function makeUtxoEngineProcessor(
 
   emitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
-    async (_uri: string, _blockHeight: number): Promise<void> => {
+    async (_uri: string, blockHeight: number): Promise<void> => {
       // Add all unconfirmed transactions to the cache to check if these
       // transactions have been confirmed:
       const startGeneration = generation
       try {
         const txs = await trackWork(
-          dataLayer.fetchTransactions({ blockHeight: 0 })
+          (async () => {
+            const openTxs = await fetchOpenTxs(dataLayer)
+            const pendingTxs = openTxs.filter(isLive)
+            const droppedTxs = openTxs.filter(tx => !isLive(tx))
+            // As in most wallets:
+            if (droppedTxs.length === 0) return pendingTxs
+            // A miner can still pick a send that was replaced, also in a block
+            // that takes the place of a recent one. No server announces that:
+            const confirmedTxs = await fetchConfirmedTxs(dataLayer, [
+              blockHeight
+            ])
+            return [
+              ...pendingTxs,
+              ...findRevivableTxs(droppedTxs, [...pendingTxs, ...confirmedTxs])
+            ]
+          })()
         )
         // A stop during the read leaves nothing to check:
         if (stopped || generation !== startGeneration) return
-        for (const tx of txs) {
-          if (tx == null) continue
-          taskCache.transactionUpdateCache[tx.txid] = {
-            processing: false
-          }
+        for (const { txid } of txs) {
+          taskCache.transactionUpdateCache[txid] = { processing: false }
         }
       } catch (error: unknown) {
         // The next block checks again:
