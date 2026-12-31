@@ -1762,6 +1762,7 @@ describe('own-spend guards in the engine', function () {
         electrumHistoryAddresses: new Set(),
         lock: new AwaitLock(),
         txLock: new AwaitLock(),
+        uncheckedPages: new Set(),
         utxoLock: new AwaitLock(),
         reportFailure: noOp,
         updateProgressRatio: noOp,
