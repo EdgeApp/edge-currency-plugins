@@ -49,12 +49,14 @@ import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
 import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
+import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
 import {
   fetchConfirmedTxs,
   findConflictingTxs,
   findRevivableTxs,
   findRivalTxs,
   getReplacedUtxos,
+  hasLiveRival,
   listScriptPubkeys
 } from './util/getReplacedUtxos'
 import { makeSendLog, SendLog } from './util/sendLog'
@@ -109,6 +111,9 @@ export interface UtxoEngineProcessor {
    * it can undo it.
    */
   processSend: (saveSend: () => Promise<SavedSend>) => Promise<void>
+
+  /** Asks a server once whether it has a send that was saved as dropped. */
+  queryDroppedTx: (txid: string) => void
 
   /** Asks a server again for the coins of these addresses of the wallet's. */
   queryUtxos: (scriptPubkeys: string[]) => Promise<void>
@@ -784,6 +789,13 @@ export function makeUtxoEngineProcessor(
       await trackWork(work)
     },
 
+    queryDroppedTx(txid) {
+      taskCache.transactionUpdateCache[txid] = {
+        isDropped: true,
+        processing: false
+      }
+    },
+
     async queryUtxos(scriptPubkeys) {
       await queryUtxos(common, scriptPubkeys)
     },
@@ -883,12 +895,12 @@ const dropConflictingTxs = async (
   return { droppedTxids, scriptPubkeys, utxos }
 }
 
-/** Tells the core about dropped transactions, and checks their coins. */
-const reportDroppedTxs = async (
+/** Tells the core about stored transactions that changed. */
+const reportTxs = async (
   common: CommonParams,
-  { droppedTxids, scriptPubkeys }: SavedSend
+  txids: string[]
 ): Promise<void> => {
-  for (const txId of droppedTxids) {
+  for (const txId of txids) {
     const [tx] = await common.dataLayer.fetchTransactions({ txId })
     if (tx == null) continue
     const transaction = await toEdgeTransaction({
@@ -902,6 +914,14 @@ const reportDroppedTxs = async (
       { isNew: false, transaction }
     ])
   }
+}
+
+/** Tells the core about dropped transactions, and checks their coins. */
+const reportDroppedTxs = async (
+  common: CommonParams,
+  { droppedTxids, scriptPubkeys }: SavedSend
+): Promise<void> => {
+  await reportTxs(common, droppedTxids)
   // The stored coins can lack one that a dropped transaction had spent, or that
   // a confirmed one created while the wallet took it for dropped:
   await queryUtxos(common, scriptPubkeys)
@@ -1575,6 +1595,45 @@ async function* processTransactionsSpecificUpdate(
 }
 
 /**
+ * Makes a dropped transaction pending again, now that a server has it. One with
+ * a rival stays dropped, since either can confirm, and so does one dropped
+ * since the server was asked.
+ */
+const restoreDroppedTx = async (
+  common: CommonParams,
+  args: { askedAt: number; chainHeight: number; tx: TransactionData }
+): Promise<void> => {
+  const { askedAt, chainHeight, tx } = args
+  const { dataLayer, sendLog } = common
+  const scriptPubkeys = listScriptPubkeys([tx])
+
+  const isRestored = await withLock(common.utxoLock, async () => {
+    const utxos = await withLock(common.txLock, async () => {
+      const [storedTx] = await dataLayer.fetchTransactions({ txId: tx.txid })
+      if (storedTx?.blockHeight !== -1) return
+      if (sendLog.hasDropped(tx.txid, askedAt)) return
+      if (await hasLiveRival(dataLayer, tx, chainHeight)) return
+
+      const utxos = await getOwnUtxosFromTx(
+        common.pluginInfo.engineInfo,
+        dataLayer,
+        tx
+      )
+      await dataLayer.saveTransactionWithUtxos({ tx, utxos })
+      sendLog.add({ droppedTxids: [], scriptPubkeys })
+      return utxos
+    })
+    if (utxos == null) return false
+    await updateChangedAddresses(common, utxos)
+    return true
+  })
+  if (!isRestored) return
+  await reportTxs(common, [tx.txid])
+  // Its own coins can be marked as spent, from when it was dropped:
+  await queryUtxos(common, scriptPubkeys)
+}
+
+/**
  * Processes an item from transactionUpdateCache by querying
  * the network for the transaction data and processing it into the DataLayer.
  * It updates the transaction and all of the transaction's UTXO with the
@@ -1593,16 +1652,22 @@ async function* processCheckTransactionConfirmation(
   let isAnswered = false
 
   try {
+    const askedAt = common.sendLog.now()
     const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
       serverUri,
       txId,
       isDropped
     )
     isAnswered = true
-    // check if blockbook tx is still not confirmed, if so, don't change anything
-    if (txResponse.blockHeight < 1) return false
+    // If it is still not confirmed, only a dropped one can change:
+    if (txResponse.blockHeight < 1 && !isDropped) return false
     // Create new tx from raw tx
     const tx = processTransactionResponse(common, { txResponse })
+    if (tx.blockHeight < 1) {
+      const chainHeight = serverState.blockHeight
+      await restoreDroppedTx(common, { askedAt, chainHeight, tx })
+      return false
+    }
     // Remove the coins the transaction spends, move the coins it creates to its
     // height, and store it, all before a send can change any of them:
     const { drops, processedTx } = await withLock(common.utxoLock, async () => {

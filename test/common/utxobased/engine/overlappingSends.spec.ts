@@ -1293,6 +1293,58 @@ describe('overlapping sends', function () {
       ])
     })
 
+    for (const isKnown of [true, false]) {
+      const title = isKnown ? 'keeps a send that a' : 'drops a send that no'
+      it(`${title} server has, of a coin gone from storage`, async function () {
+        const funds = makeCoins(3)
+        const state = await syncWallet(funds)
+        const send = await makeSend(SEND_VALUE, [funds[0]])
+        await engine.saveTx(send)
+        const sent = await fetchCoin(changeOf(send).id)
+        const child = await makeSend(10000, [{ coin: sent }])
+        const replacement = await makeReplacement(send)
+        await engine.saveTx(replacement)
+        const kept = await fetchCoin(changeOf(replacement).id)
+
+        // The server has seen the child, so it lists its change instead of the
+        // coin that it spends:
+        const { address } = walletTools.getAddress({
+          ...receivePath(0),
+          changeIndex: 1
+        })
+        const change = changeOf(child)
+        const listed = {
+          ...sent,
+          id: change.id,
+          txid: child.txid,
+          vout: Number(change.id.split('_')[1]),
+          value: String(change.value)
+        }
+        const tx = wireTx(state.txs[0], 0)
+        state.coins.set(address, [])
+        notify(state, 'subscribeAddresses', { address, tx })
+        await wakeEngine(state)
+        const [stored] = await dataLayer.fetchUtxos({ utxoIds: [sent.id] })
+        expect(stored).to.equal(undefined)
+        state.coins.set(address, [{ coin: isKnown ? listed : kept }])
+        // A server can have the replaced send as well, which has a rival:
+        state.txs.push(fromEdgeTransaction(send))
+        if (isKnown) state.txs.push(fromEdgeTransaction(child))
+
+        await engine.saveTx(child)
+        notify(state, 'subscribeNewBlock', { height: 800001, hash: '' })
+        await wakeEngine(state)
+        const height = isKnown ? 0 : -1
+        expect(await storedHeight(child.txid)).to.equal(height)
+        expect(reports.get(child.txid)?.blockHeight).to.equal(height)
+        expect(await storedHeight(send.txid)).to.equal(-1)
+        await expectWallet([
+          ...funds.slice(1).map(fundCoin),
+          isKnown ? change : changeOf(replacement)
+        ])
+      })
+    }
+
     it('drops a second replacement when the first send has confirmed', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)

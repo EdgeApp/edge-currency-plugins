@@ -1020,6 +1020,7 @@ export async function makeUtxoEngine(
         if (isDropped) {
           await reportTx(tx.txid)
           await engineProcessor.queryUtxos(listScriptPubkeys([tx]))
+          engineProcessor.queryDroppedTx(tx.txid)
         }
 
         // Tell the core about the transactions that this one replaces.

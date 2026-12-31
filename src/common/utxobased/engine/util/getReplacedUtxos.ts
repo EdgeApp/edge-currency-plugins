@@ -156,6 +156,21 @@ export const findRevivableTxs = (
 const RIVAL_BLOCKS = 100
 
 /**
+ * Whether a pending or confirmed transaction spends a coin that this one does.
+ */
+export const hasLiveRival = async (
+  dataLayer: DataLayer,
+  tx: TransactionData,
+  chainHeight: number
+): Promise<boolean> => {
+  const liveTxs = filterUndefined([
+    ...(await dataLayer.fetchTransactions({ blockHeight: 0 })),
+    ...(await fetchConfirmedTxs(dataLayer, chainHeight, RIVAL_BLOCKS))
+  ])
+  return findRivalTxs(liveTxs, [tx]).length > 0
+}
+
+/**
  * Whether a send that is about to be saved can no longer confirm, since what it
  * spends is gone. The caller holds the UTXO lock.
  */
