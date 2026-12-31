@@ -207,6 +207,7 @@ describe('pickNextTask with an answer from the server', function () {
           path: { ...PATH, addressIndex: 0 },
           scriptPubkey: 'script'
         }),
+        fetchTransactions: async () => [],
         fetchUtxos: async () => [],
         saveAddress: async () => undefined,
         updateUtxos: async (update: typeof saves[number]) => {
@@ -781,6 +782,7 @@ describe('makeUtxoEngineProcessor', function () {
     const checkQueued = async (stop: boolean): Promise<number> => {
       let queued = 0
       const tx = {
+        inputs: [],
         get txid() {
           ++queued
           return 'txid'
@@ -788,7 +790,9 @@ describe('makeUtxoEngineProcessor', function () {
       }
       let finishRead: () => void = () => {}
       const { emitter, processor } = makeProcessor({
-        fetchTransactions: async () => {
+        fetchTransactions: async ({ blockHeight }: { blockHeight: number }) => {
+          // Nothing was dropped:
+          if (blockHeight === -1) return []
           await new Promise<void>(resolve => (finishRead = resolve))
           return [tx]
         }

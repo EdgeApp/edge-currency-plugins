@@ -14,6 +14,7 @@
 - fixed: Speeding up a send also drops every later send that spends from it, and never spends the coins of one
 - fixed: A server's answer from before a send no longer brings back the coins it spent, or a send that it replaced
 - fixed: A send that confirms before it is saved keeps its block height, and a fee bump saved after that no longer marks it as dropped
+- fixed: When a transaction confirms, any unconfirmed one that spends the same coins is dropped, such as a fee bump that lost to its original
 - security: Keep private keys of a sweep out of transactions and logs
 
 ## 3.18.1 (2026-12-26)

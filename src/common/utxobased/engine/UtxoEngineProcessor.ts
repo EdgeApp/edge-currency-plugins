@@ -11,6 +11,7 @@ import {
   FailureReporter,
   makeFailureReporter
 } from '../../../util/failureReporter'
+import { filterUndefined } from '../../../util/filterUndefined'
 import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import {
@@ -48,7 +49,12 @@ import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
 import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
-import { listScriptPubkeys } from './util/getReplacedUtxos'
+import {
+  findConflictingTxs,
+  findRivalTxs,
+  getReplacedUtxos,
+  listScriptPubkeys
+} from './util/getReplacedUtxos'
 import { makeSendLog, SendLog } from './util/sendLog'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
@@ -59,12 +65,12 @@ import {
 } from './utils'
 import { UtxoWalletTools } from './UtxoWalletTools'
 
-/** What saving a send changed */
+/** What saving a send, or a confirmation, changed */
 export interface SavedSend {
   utxos: UtxoData[]
-  /** The transactions that the send takes the place of */
+  /** The transactions that can no longer confirm */
   droppedTxids: string[]
-  /** Every script that the send or a dropped transaction uses */
+  /** Every script that the saved and dropped transactions use */
   scriptPubkeys: string[]
 }
 
@@ -416,14 +422,30 @@ export function makeUtxoEngineProcessor(
       // transactions have been confirmed:
       const startGeneration = generation
       try {
-        const txs = await trackWork(
-          dataLayer.fetchTransactions({ blockHeight: 0 })
+        const { droppedTxs, pendingTxs } = await trackWork(
+          (async () => {
+            const pendingTxs = filterUndefined(
+              await dataLayer.fetchTransactions({ blockHeight: 0 })
+            )
+            // A miner can still pick a send that was replaced, and no server
+            // announces that:
+            const droppedTxs =
+              pendingTxs.length === 0
+                ? []
+                : filterUndefined(
+                    await dataLayer.fetchTransactions({ blockHeight: -1 })
+                  )
+            return { droppedTxs, pendingTxs }
+          })()
         )
         // A stop during the read leaves nothing to check:
         if (stopped || generation !== startGeneration) return
-        for (const tx of txs) {
-          if (tx == null) continue
+        for (const tx of pendingTxs) {
+          taskCache.transactionUpdateCache[tx.txid] = { processing: false }
+        }
+        for (const tx of findRivalTxs(droppedTxs, pendingTxs)) {
           taskCache.transactionUpdateCache[tx.txid] = {
+            isDropped: true,
             processing: false
           }
         }
@@ -744,62 +766,130 @@ export function makeUtxoEngineProcessor(
           common.sendLog.add({ droppedTxids, scriptPubkeys })
           return utxos
         })
-        const utxoMap: Map<string, UtxoData[]> = new Map()
-        const utxoIds: Set<string> = new Set()
-
-        // Map updated utxos
-        for (const utxo of changedUtxos) {
-          const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
-          if (!utxoMap.has(utxo.scriptPubkey))
-            utxoMap.set(utxo.scriptPubkey, utxoSet)
-          // Add utxo to set for scriptPubkey
-          utxoSet.push(utxo)
-          // Add UTXO ID set
-          utxoIds.add(utxo.id)
-        }
-
-        // Process UTXO sets for each scriptPubkey in map
-        for (const [scriptPubkey, utxos] of utxoMap.entries()) {
-          // Get saved utxo set
-          const savedUtxos = await dataLayer.fetchUtxos({ scriptPubkey })
-          // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
-          const filteredUtxos = savedUtxos.filter(
-            utxo => utxo != null && !utxoIds.has(utxo?.id)
-          ) as UtxoData[]
-
-          // Add updated utxos to utxo set
-          const combinedUtxos = [...filteredUtxos, ...utxos]
-
-          await processDataLayerUtxos(common, {
-            scriptPubkey,
-            utxos: combinedUtxos
-          })
-        }
+        await updateChangedAddresses(common, changedUtxos)
       })
       await trackWork(work)
     },
 
     async queryUtxos(scriptPubkeys) {
-      for (const addressData of await dataLayer.fetchAddresses(scriptPubkeys)) {
-        if (addressData?.path == null) continue
-        const { address } = walletTools.scriptPubkeyToAddress({
-          changePath: addressData.path,
-          scriptPubkey: addressData.scriptPubkey
-        })
-        // The next start asks about every address of a stopped processor:
-        const state = taskCache.addressSubscribeCache[address]
-        if (state == null) continue
-        taskCache.addressForUtxosCache[address] = {
-          processing: false,
-          path: state.path
-        }
-      }
+      await queryUtxos(common, scriptPubkeys)
     },
 
     async runBeforeStop<T>(work: () => Promise<T>): Promise<T> {
       return await trackWork(work())
     }
   }
+}
+
+/**
+ * Updates the balance of each address with a changed coin. The caller holds the
+ * UTXO lock.
+ */
+const updateChangedAddresses = async (
+  common: CommonParams,
+  changedUtxos: UtxoData[]
+): Promise<void> => {
+  const utxoMap: Map<string, UtxoData[]> = new Map()
+  const utxoIds: Set<string> = new Set()
+
+  // Map updated utxos
+  for (const utxo of changedUtxos) {
+    const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
+    if (!utxoMap.has(utxo.scriptPubkey)) utxoMap.set(utxo.scriptPubkey, utxoSet)
+    // Add utxo to set for scriptPubkey
+    utxoSet.push(utxo)
+    // Add UTXO ID set
+    utxoIds.add(utxo.id)
+  }
+
+  // Process UTXO sets for each scriptPubkey in map
+  for (const [scriptPubkey, utxos] of utxoMap.entries()) {
+    // Get saved utxo set
+    const savedUtxos = await common.dataLayer.fetchUtxos({ scriptPubkey })
+    // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
+    const filteredUtxos = savedUtxos.filter(
+      utxo => utxo != null && !utxoIds.has(utxo?.id)
+    ) as UtxoData[]
+
+    // Add updated utxos to utxo set
+    const combinedUtxos = [...filteredUtxos, ...utxos]
+
+    await processDataLayerUtxos(common, {
+      scriptPubkey,
+      utxos: combinedUtxos
+    })
+  }
+}
+
+/** Asks a server again for the coins of these addresses of the wallet's. */
+const queryUtxos = async (
+  common: CommonParams,
+  scriptPubkeys: string[]
+): Promise<void> => {
+  for (const addressData of await common.dataLayer.fetchAddresses(
+    scriptPubkeys
+  )) {
+    if (addressData?.path == null) continue
+    const { address } = common.walletTools.scriptPubkeyToAddress({
+      changePath: addressData.path,
+      scriptPubkey: addressData.scriptPubkey
+    })
+    // The next start asks about every address of a stopped processor:
+    const state = common.taskCache.addressSubscribeCache[address]
+    if (state == null) continue
+    common.taskCache.addressForUtxosCache[address] = {
+      processing: false,
+      path: state.path
+    }
+  }
+}
+
+/**
+ * Drops the unconfirmed transactions that can no longer confirm, now that these
+ * others have. The caller holds the UTXO lock and then the transaction lock,
+ * and afterwards updates the changed addresses and reports the drops.
+ */
+const dropConflictingTxs = async (
+  common: CommonParams,
+  confirmedTxs: TransactionData[]
+): Promise<SavedSend> => {
+  const { dataLayer, sendLog } = common
+  const conflicts = await findConflictingTxs(dataLayer, confirmedTxs)
+  const { replacedTxs } = conflicts
+  if (replacedTxs.length === 0) {
+    return { droppedTxids: [], scriptPubkeys: [], utxos: [] }
+  }
+  const utxos = await getReplacedUtxos(dataLayer, conflicts, confirmedTxs)
+  const droppedTxids = replacedTxs.map(tx => tx.txid)
+  await dataLayer.dropTransactions({ txids: droppedTxids, utxos })
+
+  const scriptPubkeys = listScriptPubkeys([...replacedTxs, ...confirmedTxs])
+  sendLog.add({ droppedTxids, scriptPubkeys })
+  return { droppedTxids, scriptPubkeys, utxos }
+}
+
+/** Tells the core about dropped transactions, and checks their coins. */
+const reportDroppedTxs = async (
+  common: CommonParams,
+  { droppedTxids, scriptPubkeys }: SavedSend
+): Promise<void> => {
+  for (const txId of droppedTxids) {
+    const [tx] = await common.dataLayer.fetchTransactions({ txId })
+    if (tx == null) continue
+    const transaction = await toEdgeTransaction({
+      dataLayer: common.dataLayer,
+      pluginInfo: common.pluginInfo,
+      tx,
+      walletId: common.walletInfo.id,
+      walletTools: common.walletTools
+    })
+    common.emitter.emit(EngineEvent.TRANSACTIONS, [
+      { isNew: false, transaction }
+    ])
+  }
+  // The stored coins can lack one that a dropped transaction had spent, or that
+  // a confirmed one created while the wallet took it for dropped:
+  await queryUtxos(common, scriptPubkeys)
 }
 
 const internalDeriveScriptAddress = async (args: {
@@ -985,7 +1075,11 @@ interface TransactionSpecificUpdateCache {
   [key: string]: { processing: boolean }
 }
 interface TransactionUpdateCache {
-  [key: string]: { processing: boolean }
+  [key: string]: {
+    /** Most servers will not know it, so it is only asked about once a block */
+    isDropped?: boolean
+    processing: boolean
+  }
 }
 
 const setLookAhead = async (common: CommonParams): Promise<void> => {
@@ -1359,6 +1453,7 @@ export async function* pickNextTask(
         cacheItem.processing = true
         removeItem(transactionUpdateCache, txId)
         yield* processCheckTransactionConfirmation(common, {
+          isDropped: cacheItem.isDropped,
           serverState,
           serverUri,
           txId
@@ -1473,12 +1568,13 @@ async function* processTransactionsSpecificUpdate(
 async function* processCheckTransactionConfirmation(
   common: CommonParams,
   args: {
+    isDropped?: boolean
     serverState: ServerState
     serverUri: string
     txId: string
   }
 ): WsTaskAsyncGenerator<TransactionResponse> {
-  const { serverState, serverUri, txId } = args
+  const { isDropped = false, serverState, serverUri, txId } = args
 
   try {
     const txResponse: TransactionResponse = yield* common.serverStates.transactionQueryTask(
@@ -1491,33 +1587,35 @@ async function* processCheckTransactionConfirmation(
     const tx = processTransactionResponse(common, { txResponse })
     // Remove the coins the transaction spends, move the coins it creates to its
     // height, and store it, all before a send can change any of them:
-    const processedTx = await withLock(
-      common.utxoLock,
-      async () =>
-        await withLock(common.txLock, async () => {
-          const utxos = await common.dataLayer.fetchUtxos({
-            utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
-          })
-          const save: UtxoData[] = []
-          for (const utxo of utxos) {
-            if (utxo != null) {
-              save.push({ ...utxo, blockHeight: tx.blockHeight })
-            }
-          }
-          await common.dataLayer.updateUtxos({
-            remove: tx.inputs.map(
-              input => `${input.txId}_${input.outputIndex}`
-            ),
-            save
-          })
-          common.sendLog.add({
-            droppedTxids: [],
-            scriptPubkeys: listScriptPubkeys([tx])
-          })
-          // Process and save new tx
-          return await common.dataLayer.saveTransaction({ tx })
+    const { drops, processedTx } = await withLock(common.utxoLock, async () => {
+      const out = await withLock(common.txLock, async () => {
+        // This goes first: until the transaction itself is stored, the next
+        // block repeats all of it.
+        const drops = await dropConflictingTxs(common, [tx])
+
+        const utxos = await common.dataLayer.fetchUtxos({
+          utxoIds: tx.outputs.map(output => `${tx.txid}_${output.n}`)
         })
-    )
+        const save: UtxoData[] = []
+        for (const utxo of utxos) {
+          if (utxo != null) save.push({ ...utxo, blockHeight: tx.blockHeight })
+        }
+        await common.dataLayer.updateUtxos({
+          remove: tx.inputs.map(input => `${input.txId}_${input.outputIndex}`),
+          save
+        })
+        common.sendLog.add({
+          droppedTxids: [],
+          scriptPubkeys: listScriptPubkeys([tx])
+        })
+        // Process and save new tx
+        const processedTx = await common.dataLayer.saveTransaction({ tx })
+        return { drops, processedTx }
+      })
+      await updateChangedAddresses(common, out.drops.utxos)
+      return out
+    })
+    await reportDroppedTxs(common, drops)
 
     const edgeTx = await toEdgeTransaction({
       dataLayer: common.dataLayer,
@@ -1542,6 +1640,7 @@ async function* processCheckTransactionConfirmation(
 
     return true
   } catch (error: unknown) {
+    if (isDropped) return false
     common.reportFailure('Processor: cannot confirm a transaction', error)
     // Delay putting the transaction back into the cache to avoid thrashing
     // on dropped transactions. 10 seconds is a reasonable compromise between
@@ -1629,8 +1728,10 @@ export async function* processAddressForTransactions(
       seenTxCheckpoint != null ? parseInt(seenTxCheckpoint) : undefined
 
     // Process and save the address's transactions
+    const confirmedTxs: TransactionData[] = []
     for (const txResponse of transactions) {
       const tx = processTransactionResponse(common, { txResponse })
+      if (tx.blockHeight > 0) confirmedTxs.push(tx)
 
       // Two addresses of one transaction can be answered at the same time, and
       // only one of them may find it missing:
@@ -1716,6 +1817,20 @@ export async function* processAddressForTransactions(
           processing: false
         }
       }
+    }
+
+    // Once for the whole page, since a first sync has many. If this fails, the
+    // page is asked for again:
+    if (confirmedTxs.length > 0) {
+      const drops = await withLock(common.utxoLock, async () => {
+        const out = await withLock(
+          common.txLock,
+          async () => await dropConflictingTxs(common, confirmedTxs)
+        )
+        await updateChangedAddresses(common, out.utxos)
+        return out
+      })
+      await reportDroppedTxs(common, drops)
     }
 
     // Make sure to update the seenTxCheckpoint after processing the transactions

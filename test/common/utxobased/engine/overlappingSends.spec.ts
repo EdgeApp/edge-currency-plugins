@@ -1145,6 +1145,118 @@ describe('overlapping sends', function () {
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
+    it('drops a saved replacement when the send it replaces confirms', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+      // This needs the change of the replacement and another coin:
+      const child = await makeSend(1.2 * COIN_VALUE, [
+        { coin: await fetchCoin(changeOf(replacement).id) },
+        funds[1]
+      ])
+      expect(inputIds(child).length).to.equal(2)
+      await engine.saveTx(child)
+
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      state.coins.set(address, [{ coin: sent }])
+      await confirmFirst(state, funds, send)
+      await wakeEngine(state)
+
+      for (const { txid } of [replacement, child]) {
+        expect(await storedHeight(txid)).to.equal(-1)
+        expect(reports.get(txid)?.blockHeight).to.equal(-1)
+      }
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
+    it('restores a replaced send when a block has it', async function () {
+      const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
+      const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]
+      const state = await syncWallet(funds)
+      const send = await makeSend(1.5 * COIN_VALUE, funds.slice(0, 2))
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const replacement = await makeReplacement(send)
+      expect(inputIds(replacement)).to.include(large.coin.id)
+      await engine.saveTx(replacement)
+      await wakeEngine(state)
+
+      // Servers only announce the block, not which send is in it:
+      const changeAddress = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      }).address
+      for (const index of [0, 2]) {
+        const { address } = walletTools.getAddress(receivePath(index))
+        state.coins.set(address, [])
+      }
+      state.coins.set(changeAddress, [{ coin: sent }])
+      state.txs.push(fromEdgeTransaction(send))
+      mineBlock(state)
+      await waitFor(
+        'the confirmation',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+      await wakeEngine(state)
+
+      // The large coin is free, since only the replacement spent it:
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
+      await expectWallet([fundCoin(large), changeOf(send)])
+    })
+
+    it('drops a send when a replacement from elsewhere confirms', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+
+      // Another device replaced it, and the server lists only that one:
+      const replacement = await makeReplacement(send)
+      const tx = fromEdgeTransaction(replacement)
+      const change = changeOf(replacement)
+      const { address } = walletTools.getAddress(receivePath(0))
+      const { address: changeAddress } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      state.txs.push(tx)
+      state.history.set(address, [tx])
+      state.coins.set(address, funds.slice(1))
+      state.coins.set(changeAddress, [
+        {
+          coin: {
+            ...sent,
+            id: change.id,
+            txid: replacement.txid,
+            vout: Number(change.id.split('_')[1]),
+            value: String(change.value)
+          }
+        }
+      ])
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
+      await waitFor(
+        'the replacement',
+        async () => (await storedHeight(replacement.txid)) === 0
+      )
+
+      mineBlock(state)
+      await waitFor(
+        'the send to go',
+        async () => (await storedHeight(send.txid)) === -1
+      )
+      expect(await storedHeight(replacement.txid)).to.equal(800001)
+      await wakeEngine(state)
+      await expectWallet([...funds.slice(1).map(fundCoin), change])
+    })
+
     it('takes back the change of a replacement that came too late', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)

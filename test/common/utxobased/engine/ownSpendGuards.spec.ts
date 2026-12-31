@@ -1795,6 +1795,7 @@ describe('own-spend guards in the engine', function () {
         lock: new AwaitLock(),
         sendLog: makeSendLog(),
         txLock: new AwaitLock(),
+        utxoLock: new AwaitLock(),
         reportFailure: noOp,
         updateProgressRatio: noOp,
         updateSeenTxCheckpoint: noOp,

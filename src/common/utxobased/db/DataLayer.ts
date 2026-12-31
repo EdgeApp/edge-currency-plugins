@@ -333,6 +333,12 @@ export interface DataLayer {
    */
   updateUtxos: (args: { remove: string[]; save: UtxoData[] }) => Promise<void>
   numTransactions: () => number
+  /** Marks stored transactions as dropped, and saves coins, in one write. */
+  dropTransactions: (args: {
+    txids: string[]
+    utxos: UtxoData[]
+  }) => Promise<void>
+
   /** Which of these transactions are stored as dropped. */
   fetchDroppedTxids: (txids: string[]) => Promise<string[]>
   removeTransaction: (txId: string) => Promise<void>
@@ -740,6 +746,15 @@ export async function makeDataLayer(
 
     numTransactions(): number {
       return numTransactions
+    },
+
+    async dropTransactions({ txids, utxos }): Promise<void> {
+      await withLock(lock, async () => {
+        await db.batchWrite({
+          patchTxs: txids.map(makeDropPatch),
+          putRows: utxos.length > 0 ? [{ table: 'utxo', rows: utxos }] : []
+        })
+      })
     },
 
     async fetchDroppedTxids(txids: string[]): Promise<string[]> {

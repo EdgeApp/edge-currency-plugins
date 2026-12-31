@@ -979,7 +979,9 @@ export async function makeUtxoEngine(
           if (!isDropped && replacedTx?.blockHeight === 0) {
             const replaced = await findReplacedTxs(dataLayer, replacedTx)
             replacedTxs = replaced.replacedTxs
-            ownUtxos.push(...(await getReplacedUtxos(dataLayer, replaced, tx)))
+            ownUtxos.push(
+              ...(await getReplacedUtxos(dataLayer, replaced, [tx]))
+            )
           }
           const droppedTxids = replacedTxs.map(tx => tx.txid)
           // One write, so no crash can record a send without its change output,
