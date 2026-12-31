@@ -124,9 +124,9 @@ describe('fees', function () {
 
     it('should not keep updating when stopped while it starts', async () => {
       let answer: () => void = () => {}
-      const { setInterval: realSetInterval } = global
-      let intervals = 0
-      const countInterval: unknown = () => ++intervals
+      const { setTimeout: realSetTimeout } = global
+      let timers = 0
+      const countTimer: unknown = () => ++timers
       const slow = await makeFees({
         pluginStore,
         pluginInfo: fakeMakePluginInfo,
@@ -139,16 +139,56 @@ describe('fees', function () {
         },
         log: fakeLog
       })
-      global.setInterval = countInterval as typeof setInterval
+      global.setTimeout = countTimer as typeof setTimeout
       try {
         const starting = slow.start()
         slow.stop()
         answer()
         await starting
-        expect(intervals).equals(0)
+        expect(timers).equals(0)
       } finally {
-        global.setInterval = realSetInterval
+        global.setTimeout = realSetTimeout
       }
+    })
+
+    it('should wait for a slow update to end before the next', async () => {
+      const vendorUri = 'https://vendor.test/fees'
+      let active = 0
+      let overlaps = 0
+      let updates = 0
+      const slow = await makeFees({
+        pluginStore,
+        pluginInfo: {
+          ...fakeMakePluginInfo,
+          engineInfo: {
+            ...fakeMakePluginInfo.engineInfo,
+            feeUpdateInterval: 5,
+            mempoolSpaceFeeInfoServer: vendorUri
+          }
+        },
+        io: {
+          ...fakeIo,
+          fetch: async uri => {
+            if (uri === vendorUri) {
+              ++updates
+              if (++active > 1) ++overlaps
+              await new Promise(resolve => setTimeout(resolve, 30))
+              --active
+            }
+            throw new Error('offline')
+          }
+        },
+        log: fakeLog
+      })
+      await slow.start()
+      await new Promise(resolve => setTimeout(resolve, 200))
+      slow.stop()
+      expect(updates).greaterThan(2)
+      expect(overlaps).equals(0)
+
+      const stoppedAt = updates
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(updates).equals(stoppedAt)
     })
   })
 })
