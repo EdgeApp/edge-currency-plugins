@@ -39,13 +39,13 @@ import {
   xprivToPrivateKey,
   xprivToXPub
 } from '../../../../src/common/utxobased/keymanager/keymanager'
+import { RECIPIENT_ADDRESS } from '../../../util/addresses'
 import { testLog } from '../../../util/testLog'
 import { makeWalletTables } from '../../../utils'
 
 const ECPair = ECPairFactory(secp256k1)
 
 // An address nobody here controls; the recipient in the spends below.
-const RECIPIENT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
 const RECIPIENT_SCRIPT = addressToScriptPubkey({
   address: RECIPIENT_ADDRESS,
   coin: 'bitcoin'
