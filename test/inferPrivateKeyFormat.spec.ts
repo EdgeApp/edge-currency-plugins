@@ -27,4 +27,27 @@ describe('inferPrivateKeyFormat', function () {
       })
     ).equals('bip44')
   })
+
+  it('prefers bip49 over older formats', function () {
+    expect(
+      inferPrivateKeyFormat({
+        publicKeys: { bip32: 'xpub', bip44: 'xpub', bip84: 'zpub' }
+      })
+    ).equals('bip49')
+    expect(
+      inferPrivateKeyFormat({
+        publicKeys: { bip32: 'xpub', bip44: 'xpub' }
+      })
+    ).equals('bip44')
+  })
+
+  it('returns bip32 for bip32-only, or for no keys at all', function () {
+    expect(inferPrivateKeyFormat({ publicKeys: { bip32: 'xpub' } })).equals(
+      'bip32'
+    )
+    expect(inferPrivateKeyFormat({ publicKeys: {} })).equals('bip32')
+    expect(inferPrivateKeyFormat({ publicKeys: { bip44: undefined } })).equals(
+      'bip32'
+    )
+  })
 })

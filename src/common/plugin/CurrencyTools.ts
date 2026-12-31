@@ -19,10 +19,22 @@ import {
   asSafeWalletInfo,
   getSupportedFormats,
   inferPrivateKeyFormat,
-  PrivateKey
+  PrivateKey,
+  PublicKey
 } from '../utxobased/keymanager/cleaners'
 import { EncodeUriMetadata, ExtendedParseUri, PluginInfo } from './types'
 import { getFormatsForNetwork } from './utils'
+
+/**
+ * Reads a public key, unless it has no xpub for any format.
+ * The cleaner alone accepts those, since every format is optional.
+ */
+function findPublicKey(raw: unknown): PublicKey | undefined {
+  const publicKey = asMaybe(asPublicKey)(raw)
+  if (publicKey == null) return
+  if (Object.values(publicKey.publicKeys).every(xpub => xpub == null)) return
+  return publicKey
+}
 
 /**
  * The core currency plugin.
@@ -239,24 +251,19 @@ export function makeCurrencyTools(
 
     getSplittableTypes(walletInfo: EdgeWalletInfo): string[] {
       const { keys = {} } = walletInfo
-      let format = keys.format
-      if (typeof format !== 'string') {
-        // Full keys already match PublicKey, or view-only shares nest it under
-        // keys.publicKeys (derivePublicKey / wallet-share payload shape).
-        const publicKey =
-          asMaybe(asPublicKey)(keys) ?? asMaybe(asPublicKey)(keys.publicKeys)
-        if (publicKey != null) {
-          format = inferPrivateKeyFormat(publicKey)
-        } else {
-          format = 'bip32'
-        }
-      }
+      // View-only wallets nest their public key one level deeper than the
+      // public wallet info does, and may not have a stored format:
+      const format: string =
+        typeof keys.format === 'string'
+          ? keys.format
+          : inferPrivateKeyFormat(
+              findPublicKey(keys.publicKeys) ??
+                findPublicKey(keys) ?? { publicKeys: {} }
+            )
       const forks = engineInfo.forks ?? []
 
       return forks
-        .filter(network =>
-          getFormatsForNetwork(network).includes(format as string)
-        )
+        .filter(network => getFormatsForNetwork(network).includes(format))
         .map(network => `wallet:${network}`)
     }
   }
