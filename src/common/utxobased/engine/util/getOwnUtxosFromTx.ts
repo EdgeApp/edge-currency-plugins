@@ -56,6 +56,7 @@ export const getOwnUtxosFromTx = async (
     const address = outputAddresses[i]
     if (address != null) {
       const id = outputUtxoIds[i]
+      const storedUtxo = storedUtxos.get(id)
       const path = address.path
       if (path != null) {
         const redeemScript = address.redeemScript
@@ -78,10 +79,11 @@ export const getOwnUtxosFromTx = async (
           script,
           redeemScript,
           scriptType,
-          blockHeight: tx.blockHeight,
+          // A server can have reported the coin already:
+          blockHeight: Math.max(tx.blockHeight, storedUtxo?.blockHeight ?? 0),
           // A later send can have spent it already. Only a server's answer
           // makes a spent coin spendable again:
-          spent: storedUtxos.get(id)?.spent ?? false
+          spent: storedUtxo?.spent ?? false
         }
         ownUtxos.push(utxo)
       }

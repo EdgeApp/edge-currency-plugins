@@ -734,10 +734,15 @@ export function makeUtxoEngineProcessor(
     },
     async processSend(saveSend) {
       const work = withLock(common.utxoLock, async () => {
-        const { droppedTxids, utxos: changedUtxos } = await saveSend()
-        common.sendLog.add({
-          droppedTxids,
-          scriptPubkeys: changedUtxos.map(utxo => utxo.scriptPubkey)
+        // No server's report of a transaction can come between what this reads
+        // and what it writes:
+        const changedUtxos = await withLock(common.txLock, async () => {
+          const { droppedTxids, utxos } = await saveSend()
+          common.sendLog.add({
+            droppedTxids,
+            scriptPubkeys: utxos.map(utxo => utxo.scriptPubkey)
+          })
+          return utxos
         })
         const utxoMap: Map<string, UtxoData[]> = new Map()
         const utxoIds: Set<string> = new Set()
@@ -917,7 +922,10 @@ interface CommonParams {
    * server's answer, and all those of a send.
    */
   utxoLock: AwaitLock
-  /** Held from checking whether a transaction is stored until it is. */
+  /**
+   * Held from reading a stored transaction until what follows from it is
+   * stored. Work that needs both locks takes the UTXO lock first.
+   */
   txLock: AwaitLock
 }
 
@@ -1495,9 +1503,10 @@ async function* processCheckTransactionConfirmation(
       })
     })
     // Process and save new tx
-    const processedTx = await common.dataLayer.saveTransaction({
-      tx
-    })
+    const processedTx = await withLock(
+      common.txLock,
+      async () => await common.dataLayer.saveTransaction({ tx })
+    )
 
     const edgeTx = await toEdgeTransaction({
       dataLayer: common.dataLayer,

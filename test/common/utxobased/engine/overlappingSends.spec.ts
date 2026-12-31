@@ -659,7 +659,7 @@ describe('overlapping sends', function () {
     interface ServerState {
       /** What the server lists as unspent, per address */
       coins: Map<string, Array<Pick<Fund, 'coin'>>>
-      /** What the server lists as unconfirmed history, per address */
+      /** What the server lists as history, per address */
       history: Map<string, TransactionData[]>
       push: Map<string, (data: unknown) => void>
       /** The transactions the server can be asked for */
@@ -731,7 +731,7 @@ describe('overlapping sends', function () {
             if (txs == null) return
             return accountInfo(
               descriptor,
-              txs.map(tx => wireTx(tx, 0))
+              txs.map(tx => wireTx(tx, state.minedHeight))
             )
           }
           case 'getTransaction': {
@@ -919,6 +919,77 @@ describe('overlapping sends', function () {
         'the send to come back',
         async () => (await storedHeight(send.txid)) === 0
       )
+    })
+
+    /** Lets the server report this send as mined, to one of its addresses. */
+    const confirmSend = (state: ServerState, send: EdgeTransaction): void => {
+      const { address } = walletTools.getAddress(receivePath(0))
+      const tx = fromEdgeTransaction(send)
+      state.minedHeight = 800001
+      state.history.set(address, [tx])
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 800001) })
+    }
+
+    it('keeps the height of a send that confirms before it is saved', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const { address } = walletTools.getAddress(receivePath(0))
+      state.coins.set(address, funds.slice(1))
+      confirmSend(state, send)
+      await waitFor(
+        'the confirmation',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+
+      await engine.saveTx(send)
+      expect(await storedHeight(send.txid)).to.equal(800001)
+      const change = changeOf(send)
+      const [coin] = await dataLayer.fetchUtxos({ utxoIds: [change.id] })
+      expect(coin?.blockHeight).to.equal(800001)
+      await expectWallet([...funds.slice(1).map(fundCoin), change])
+    })
+
+    it('keeps the height of a send that confirms while it is saved', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const { address } = walletTools.getAddress(receivePath(0))
+      state.coins.set(address, funds.slice(1))
+
+      const held = holdRead(txDatabase, funds[0].coin.id)
+      const save = engine.saveTx(send)
+      await held.reached
+      confirmSend(state, send)
+      await wakeEngine(state)
+      held.release()
+      await save
+
+      await waitFor(
+        'the confirmation',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+    })
+
+    it('drops a replacement when the send it replaces has confirmed', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      const { address } = walletTools.getAddress(receivePath(0))
+      state.coins.set(address, funds.slice(1))
+      confirmSend(state, send)
+      await waitFor(
+        'the confirmation',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+
+      await engine.saveTx(replacement)
+      expect(await storedHeight(send.txid)).to.equal(800001)
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
+      expect(reports.get(replacement.txid)).to.equal(-1)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
     it('applies the newest of two answers that arrive during a save', async function () {

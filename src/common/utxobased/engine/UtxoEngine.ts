@@ -924,21 +924,52 @@ export async function makeUtxoEngine(
         const tx = fromEdgeTransaction(edgeTx)
         const replacedTxid: string | undefined =
           edgeTx.otherParams?.replacedTxid
-        const [replacedTx] =
-          replacedTxid == null
-            ? []
-            : await dataLayer.fetchTransactions({ txId: replacedTxid })
-        // Saving the same replacement again must not free coins that a later
-        // send has spent:
-        const isNewReplacement =
-          replacedTx != null && replacedTx.blockHeight !== -1
         let replacedTxs: TransactionData[] = []
+        let isTooLate = false
+        const reportTx = async (tx: TransactionData): Promise<void> => {
+          const transaction = await toEdgeTransaction({
+            dataLayer,
+            pluginInfo,
+            tx,
+            walletId: walletInfo.id,
+            walletTools
+          })
+          emitter.emit(EngineEvent.TRANSACTIONS, [
+            { isNew: false, transaction }
+          ])
+        }
 
         // Reconcile the wider UTXO set and emit the balance change, which is
         // measured against the balance each address last reported.
         await engineProcessor.processSend(async () => {
-          const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
-          if (replacedTx != null && isNewReplacement) {
+          // A server can have reported the send in a block already, which the
+          // caller does not know:
+          const [storedTx] = await dataLayer.fetchTransactions({
+            txId: tx.txid
+          })
+          if (storedTx != null && storedTx.blockHeight > 0) {
+            tx.blockHeight = storedTx.blockHeight
+            tx.confirmations = storedTx.confirmations
+          }
+
+          const [replacedTx] =
+            replacedTxid == null
+              ? []
+              : await dataLayer.fetchTransactions({ txId: replacedTxid })
+          // The replacement came too late if the other one is in a block. It
+          // cannot confirm, so it changes no coins:
+          isTooLate =
+            replacedTx != null &&
+            replacedTx.blockHeight > 0 &&
+            tx.blockHeight <= 0
+          if (isTooLate) tx.blockHeight = -1
+
+          const ownUtxos = isTooLate
+            ? []
+            : await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
+          // Saving the same replacement again must not free coins that a later
+          // send has spent, so this is only for one still pending:
+          if (replacedTx?.blockHeight === 0) {
             const replaced = await findReplacedTxs(dataLayer, replacedTx)
             replacedTxs = replaced.replacedTxs
             ownUtxos.push(...(await getReplacedUtxos(dataLayer, replaced, tx)))
@@ -960,6 +991,8 @@ export async function makeUtxoEngine(
           }
         })
 
+        if (isTooLate) await reportTx(tx)
+
         // If the transaction being saved replaces a transaction, update it,
         // and all that spend from it. The stored notes stay with them.
         if (replacedTxs.length > 0) {
@@ -967,16 +1000,7 @@ export async function makeUtxoEngine(
             const droppedTx = await dataLayer.saveTransaction({
               tx: { ...replaced, blockHeight: -1, confirmations: undefined }
             })
-            const droppedEdgeTx = await toEdgeTransaction({
-              dataLayer,
-              pluginInfo,
-              tx: droppedTx,
-              walletId: walletInfo.id,
-              walletTools
-            })
-            emitter.emit(EngineEvent.TRANSACTIONS, [
-              { isNew: false, transaction: droppedEdgeTx }
-            ])
+            await reportTx(droppedTx)
           }
           // A server's answer can have removed the freed coins already, and no
           // server reports a change to an address the replacement leaves out:
