@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 import * as chai from 'chai'
 import { expect } from 'chai'
+import chaiAsPromised from 'chai-as-promised'
 import { EdgeTxDatabase } from 'edge-core-js/types'
 
 import {
@@ -20,6 +21,7 @@ import { testLog } from '../../../util/testLog'
 import { makeRecordingLog, makeWalletTables } from '../../../utils'
 
 chai.should()
+chai.use(chaiAsPromised)
 
 interface Fixtures {
   assertNumAddressesWithPaths: (expectedNum: number) => void
