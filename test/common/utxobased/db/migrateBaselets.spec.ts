@@ -450,6 +450,32 @@ describe('migrateBaselets', function () {
     expect(first.rows[1]).not.have.property('path')
   })
 
+  it('replaces a damaged stored address with the one in the files', async function () {
+    const files = makeMemoryDisklet()
+    await writeBaselets(files, { addresses: 2, utxos: 0, txs: 0 })
+    const db = await freshDatabase()
+    // One holds a script the files have, and one a path they have:
+    const { lastQueriedBlockHeight: _height, ...damaged } = address(0) as any
+    await db.putRows([
+      {
+        table: 'address',
+        rows: [damaged, { ...address(1), scriptPubkey: 'a914ff', used: 'yes' }]
+      }
+    ])
+    const { log, lines } = makeRecordingLog()
+    await runImport({ txDatabase: db, legacyDisklet: files, log })
+
+    const rows = await addressRows(db)
+    expect([...rows.keys()].sort((a, b) => a.localeCompare(b))).deep.equals([
+      'a9140',
+      'a9141'
+    ])
+    expect(rows.get('a9140')?.lastQueriedBlockHeight).equals(100)
+    expect(rows.get('a9141')?.path?.addressIndex).equals(1)
+    expect(lines[1].text).includes('stored address a9140')
+    expect(lines[1].text).includes('stored address a914ff')
+  })
+
   it('queries a stored address from the start when history is missing', async function () {
     const files = makeMemoryDisklet()
     await writeBaselets(files, { addresses: 1, utxos: 0, txs: 1 })
