@@ -754,6 +754,121 @@ describe('own-spend guards in the engine', function () {
       expect(overlaps).to.equal(0)
       await engine.killEngine()
     })
+
+    describe('when a second send spends the change of the first', function () {
+      interface TwoSends {
+        engine: EdgeCurrencyEngine
+        first: EdgeTransaction
+        second: EdgeTransaction
+        readChange: () => Promise<UtxoData | undefined>
+        txDatabase: EdgeTxDatabase
+      }
+
+      const makeTwoSends = async (): Promise<TwoSends> => {
+        const txDatabase = await makeWalletDatabase()
+        const dataLayer = await openDataLayer(txDatabase)
+        await dataLayer.updateUtxos({ remove: [], save: [ownUtxo()] })
+        const engine = await makeEngine(txDatabase)
+        await engine.addGapLimitAddresses([])
+
+        const firstRecord = recordFromHex(await makeOwnSpendHex(), [ownInput])
+        const { scriptPubkey } = walletTools.getScriptPubkey(CHANGE_PATH)
+        const change = firstRecord.outputs.find(
+          output => output.scriptPubkey === scriptPubkey
+        )
+        if (change == null) throw new Error('No change output')
+
+        // The second send leaves nothing in the wallet:
+        const tx = new Transaction()
+        tx.version = 2
+        tx.addInput(
+          Buffer.from(firstRecord.txid, 'hex').reverse(),
+          change.n,
+          RBF_SEQUENCE
+        )
+        tx.addOutput(
+          Buffer.from(recipientScript, 'hex'),
+          Number(change.amount) - 200
+        )
+        const secondRecord = recordFromHex(tx.toHex(), [change])
+        return {
+          engine,
+          first: makeSentTx(firstRecord),
+          second: makeSentTx(secondRecord),
+          readChange: async () => {
+            const [utxo] = await dataLayer.fetchUtxos({
+              utxoIds: [`${firstRecord.txid}_${change.n}`]
+            })
+            return utxo
+          },
+          txDatabase
+        }
+      }
+
+      it('keeps the change spent while the two overlap', async function () {
+        const {
+          engine,
+          first,
+          second,
+          readChange,
+          txDatabase
+        } = await makeTwoSends()
+        // Hold each write that only touches coins, so that the second send
+        // begins during the first one's:
+        const { batchWrite } = txDatabase
+        let onCoinWrite: () => void = noOp
+        const writingCoins = new Promise<void>(resolve => {
+          onCoinWrite = resolve
+        })
+        txDatabase.batchWrite = async ops => {
+          if (ops.putRows?.length === 1 && ops.putRows[0].table === 'utxo') {
+            onCoinWrite()
+            await new Promise(resolve => setTimeout(resolve, 50))
+          }
+          await batchWrite(ops)
+        }
+        const savingFirst = engine.saveTx(first)
+        await writingCoins
+        expect((await readChange())?.spent).to.equal(false)
+        await Promise.all([savingFirst, engine.saveTx(second)])
+
+        expect((await readChange())?.spent).to.equal(true)
+        expect(engine.getBalance({ tokenId: null })).to.equal('0')
+        await engine.killEngine()
+      })
+
+      it('keeps the change spent when the first is saved again', async function () {
+        const { engine, first, second, readChange } = await makeTwoSends()
+        await engine.saveTx(first)
+        await engine.saveTx(second)
+        await engine.saveTx(first)
+        expect((await readChange())?.spent).to.equal(true)
+        expect(engine.getBalance({ tokenId: null })).to.equal('0')
+        await engine.killEngine()
+      })
+
+      it('releases the change when a server still has it unspent', async function () {
+        const { engine, first, second, readChange } = await makeTwoSends()
+        await engine.saveTx(first)
+        await engine.saveTx(second)
+        const change = await readChange()
+        if (change == null) throw new Error('No change coin')
+
+        const { address } = walletTools.getAddress(CHANGE_PATH)
+        server.answer = ({ method, params }) =>
+          method === 'getAccountUtxo' && params.descriptor === address
+            ? [{ txid: change.txid, vout: change.vout, value: change.value }]
+            : undefined
+        await engine.startEngine()
+        for (let tries = 0; tries < 200; ++tries) {
+          if (engine.getBalance({ tokenId: null }) !== '0') break
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        await engine.killEngine()
+        expect((await readChange())?.spent).to.equal(false)
+        expect(engine.getBalance({ tokenId: null })).to.equal(change.value)
+      })
+    })
   })
 
   describe('saveTx() with a failing disk', function () {

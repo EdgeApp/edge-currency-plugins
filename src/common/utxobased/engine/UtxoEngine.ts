@@ -939,22 +939,23 @@ export async function makeUtxoEngine(
 
         const tx = fromEdgeTransaction(edgeTx)
 
-        // One write, so no crash can record a send without its change output:
-        const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
-        await dataLayer.saveTransactionWithUtxos({
-          tx,
-          scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
-          utxos: ownUtxos,
-          known: {
-            feeRateUsed: edgeTx.feeRateUsed,
-            memos: edgeTx.memos,
-            ourReceiveAddresses: edgeTx.ourReceiveAddresses
-          }
-        })
-
         // Reconcile the wider UTXO set and emit the balance change, which is
         // measured against the balance each address last reported.
-        await engineProcessor.processUtxos(ownUtxos)
+        await engineProcessor.processUtxos(async () => {
+          const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
+          // One write, so no crash can record a send without its change output:
+          await dataLayer.saveTransactionWithUtxos({
+            tx,
+            scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys,
+            utxos: ownUtxos,
+            known: {
+              feeRateUsed: edgeTx.feeRateUsed,
+              memos: edgeTx.memos,
+              ourReceiveAddresses: edgeTx.ourReceiveAddresses
+            }
+          })
+          return ownUtxos
+        })
 
         const unsignedTx = edgeTx.otherParams?.unsignedTx
         if (unsignedTx != null) sweepWifsByTx.delete(unsignedTx)

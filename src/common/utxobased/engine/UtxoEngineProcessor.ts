@@ -83,7 +83,12 @@ export interface UtxoEngineProcessor {
 
   loadWifs: (wifs: string[]) => Promise<void>
 
-  processUtxos: (utxos: UtxoData[]) => Promise<void>
+  /**
+   * Runs `saveUtxos`, which saves a send and returns the coins it changed, and
+   * then updates the balance of each address they are at. Nothing else changes
+   * a coin until all of it is done.
+   */
+  processUtxos: (saveUtxos: () => Promise<UtxoData[]>) => Promise<void>
 
   /**
    * Runs work that writes to the wallet's database, and makes `stop` wait for
@@ -714,24 +719,24 @@ export function makeUtxoEngineProcessor(
         }
       }
     },
-    async processUtxos(utxos: UtxoData[]) {
-      const utxoMap: Map<string, UtxoData[]> = new Map()
-      const utxoIds: Set<string> = new Set()
+    async processUtxos(saveUtxos) {
+      const work = withLock(common.utxoLock, async () => {
+        const utxoMap: Map<string, UtxoData[]> = new Map()
+        const utxoIds: Set<string> = new Set()
 
-      // Map updated utxos
-      for (const utxo of utxos) {
-        const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
-        if (!utxoMap.has(utxo.scriptPubkey))
-          utxoMap.set(utxo.scriptPubkey, utxoSet)
-        // Add utxo to set for scriptPubkey
-        utxoSet.push(utxo)
-        // Add UTXO ID set
-        utxoIds.add(utxo.id)
-      }
+        // Map updated utxos
+        for (const utxo of await saveUtxos()) {
+          const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
+          if (!utxoMap.has(utxo.scriptPubkey))
+            utxoMap.set(utxo.scriptPubkey, utxoSet)
+          // Add utxo to set for scriptPubkey
+          utxoSet.push(utxo)
+          // Add UTXO ID set
+          utxoIds.add(utxo.id)
+        }
 
-      // Process UTXO sets for each scriptPubkey in map
-      for (const [scriptPubkey, utxos] of utxoMap.entries()) {
-        const work = withLock(common.utxoLock, async () => {
+        // Process UTXO sets for each scriptPubkey in map
+        for (const [scriptPubkey, utxos] of utxoMap.entries()) {
           // Get saved utxo set
           const savedUtxos = await dataLayer.fetchUtxos({ scriptPubkey })
           // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
@@ -746,9 +751,9 @@ export function makeUtxoEngineProcessor(
             scriptPubkey,
             utxos: combinedUtxos
           })
-        })
-        await trackWork(work)
-      }
+        }
+      })
+      await trackWork(work)
     },
 
     async runBeforeStop<T>(work: () => Promise<T>): Promise<T> {
@@ -871,7 +876,10 @@ interface CommonParams {
   serverStates: ServerStates
   walletFormats: CurrencyFormat[]
   lock: AwaitLock
-  /** Held while reading an address's coins and writing them back. */
+  /**
+   * Held while reading coins and writing them back: one address's for a
+   * server's answer, and all those of a send.
+   */
   utxoLock: AwaitLock
   /** Held from checking whether a transaction is stored until it is. */
   txLock: AwaitLock
