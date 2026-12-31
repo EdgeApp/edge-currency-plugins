@@ -62,6 +62,7 @@ import {
   UtxoTxOtherParams
 } from './types'
 import { getOwnUtxosFromTx } from './util/getOwnUtxosFromTx'
+import { makeSweepKeyStore } from './util/makeSweepKeyStore'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
 import {
   addressFromScriptPubkey,
@@ -170,10 +171,10 @@ export async function makeUtxoEngine(
   // cancels them all.
   const activeSweeps = new Set<() => Promise<void>>()
 
-  // The private keys (WIFs) that sign a sweep, by its unsigned transaction.
-  // They stay until the sweep is saved, because a wallet can pause or resync before
-  // the user confirms, and a failed broadcast signs again.
-  const sweepWifsByTx = new Map<string, string[]>()
+  // The private keys (WIFs) that sign a sweep. They stay here, and never in an
+  // `EdgeTransaction`, until the sweep is saved, because a wallet can pause or
+  // resync before the user confirms, and a failed broadcast signs again.
+  const sweepKeyStore = makeSweepKeyStore(io)
 
   // Counts the kills, so a start can tell that the engine was killed since:
   let killCount = 0
@@ -837,8 +838,6 @@ export async function makeUtxoEngine(
       nativeAmount = bs.sub(nativeAmount, networkFee)
 
       const { privateKeys, ...safeSpendInfo } = edgeSpendInfo
-      if (privateKeys != null) sweepWifsByTx.set(tx.hex, privateKeys)
-
       const otherParams: UtxoTxOtherParams = {
         unsignedTx: tx.hex,
         psbt: {
@@ -848,6 +847,9 @@ export async function makeUtxoEngine(
         },
         edgeSpendInfo: safeSpendInfo,
         ourScriptPubkeys
+      }
+      if (privateKeys != null) {
+        otherParams.sweepKeyTicket = sweepKeyStore.add(privateKeys)
       }
 
       const transaction: EdgeTransaction = {
@@ -957,8 +959,8 @@ export async function makeUtxoEngine(
           return ownUtxos
         })
 
-        const unsignedTx = edgeTx.otherParams?.unsignedTx
-        if (unsignedTx != null) sweepWifsByTx.delete(unsignedTx)
+        const sweepKeyTicket = edgeTx.otherParams?.sweepKeyTicket
+        if (sweepKeyTicket != null) sweepKeyStore.remove(sweepKeyTicket)
       })
     },
 
@@ -1013,7 +1015,7 @@ export async function makeUtxoEngine(
       const otherParams = transaction.otherParams as UtxoTxOtherParams
       if (otherParams == null) throw new Error('Invalid transaction data')
 
-      const { psbt, unsignedTx }: UtxoTxOtherParams = otherParams
+      const { psbt, sweepKeyTicket }: UtxoTxOtherParams = otherParams
       if (psbt == null) throw new Error('Invalid transaction data')
 
       const privateKey = asMaybeCurrencyPrivateKey(privateKeys)
@@ -1032,7 +1034,11 @@ export async function makeUtxoEngine(
 
       // Use the private keys (WIFs) of a sweep, otherwise get them from the
       // PSBT inputs.
-      const sweepWifs = sweepWifsByTx.get(unsignedTx)
+      const sweepWifs =
+        sweepKeyTicket == null ? undefined : sweepKeyStore.get(sweepKeyTicket)
+      if (sweepKeyTicket != null && sweepWifs == null) {
+        throw new Error('This sweep has expired. Please make it again.')
+      }
       const privateKeyEncodings = await (async (): Promise<
         PrivateKeyEncoding[]
       > => {

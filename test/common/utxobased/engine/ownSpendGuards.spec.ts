@@ -1,6 +1,7 @@
 import secp256k1 from '@bitcoinerlab/secp256k1'
 import { payments, script as bitcoinScript, Transaction } from 'altcoin-js'
 import { expect } from 'chai'
+import { randomBytes } from 'crypto'
 import { Disklet, makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
 import { makeMemoryTxDatabase } from 'edge-core-js'
@@ -194,6 +195,8 @@ describe('own-spend guards in the engine', function () {
       initOptions: {},
       io: {
         ...makeFakeIo(),
+        // The fake one repeats itself, and each sweep needs its own secret:
+        random: bytes => Uint8Array.from(randomBytes(bytes)),
         fetchCors: async () => {
           // Only the parts a refused broadcast reads:
           const response: unknown = {
@@ -1269,6 +1272,91 @@ describe('own-spend guards in the engine', function () {
       await engine.killEngine()
       const signed = await engine.signTx(unsigned, keys)
       expect(signed.signedTx).to.not.equal('')
+    })
+
+    /** Makes the same sweep twice, as a user does who cancels the first. */
+    const makeTwoSweeps = async (): Promise<{
+      engine: EdgeCurrencyEngine
+      sweeps: EdgeTransaction[]
+    }> => {
+      const txDatabase = await makeWalletDatabase()
+      const dataLayer = await openDataLayer(txDatabase)
+      await dataLayer.updateUtxos({ remove: [], save: [ownUtxo()] })
+      const engine = await makeEngine(txDatabase)
+      const wif = ECPair.fromPrivateKey(Buffer.from(privateKey, 'hex')).toWIF()
+      const sweeps: EdgeTransaction[] = []
+      for (let i = 0; i < 2; ++i) {
+        sweeps.push(
+          await engine.makeSpend({
+            tokenId: null,
+            privateKeys: [wif],
+            spendTargets: [
+              { publicAddress: RECIPIENT_ADDRESS, nativeAmount: '40000' }
+            ]
+          })
+        )
+      }
+      return { engine, sweeps }
+    }
+
+    it('cannot be read from the engine without the transaction', async function () {
+      const { engine, sweeps } = await makeTwoSweeps()
+      const [cancelled, other] = sweeps
+      // Everything about the cancelled sweep but the secret it carried. The
+      // engine finds no key of its own for the coin:
+      const { sweepKeyTicket, ...otherParams } = cancelled.otherParams ?? {}
+      const signWith = async (ticket?: JsonObject): Promise<string> =>
+        await engine
+          .signTx(
+            {
+              ...cancelled,
+              otherParams: { ...otherParams, sweepKeyTicket: ticket }
+            },
+            keys
+          )
+          .then(
+            () => 'signed',
+            (error: unknown) => String(error)
+          )
+      expect(await signWith()).to.include('Unable to find previous transaction')
+      // Nor does another sweep of the same key open it:
+      expect(
+        await signWith({
+          id: sweepKeyTicket?.id,
+          pad: other.otherParams?.sweepKeyTicket?.pad
+        })
+      ).to.not.equal('signed')
+      expect(await signWith(sweepKeyTicket)).to.equal('signed')
+      await engine.killEngine()
+    })
+
+    it('sign each of two sweeps that are the same', async function () {
+      const { engine, sweeps } = await makeTwoSweeps()
+      const [first, second] = sweeps
+      expect(first.otherParams?.unsignedTx).to.equal(
+        second.otherParams?.unsignedTx
+      )
+      for (const sweep of sweeps) {
+        // A failed broadcast signs again:
+        for (let tries = 0; tries < 2; ++tries) {
+          const signed = await engine.signTx(sweep, keys)
+          expect(signed.signedTx).to.not.equal('')
+        }
+      }
+      await engine.killEngine()
+    })
+
+    it('are gone once the sweep is saved', async function () {
+      const { engine, sweeps } = await makeTwoSweeps()
+      await engine.addGapLimitAddresses([])
+      const signed = await engine.signTx(sweeps[0], keys)
+      await engine.saveTx(signed)
+      const outcome = await engine.signTx(signed, keys).then(
+        () => 'signed',
+        (error: unknown) => String(error)
+      )
+      expect(outcome).to.include('This sweep has expired')
+      await engine.killEngine()
     })
   })
 
