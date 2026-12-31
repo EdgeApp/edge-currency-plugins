@@ -13,7 +13,7 @@ import {
 
 import { unixTime } from '../../../util/unixTime'
 import { AddressPath, ChangePath, CurrencyFormat } from '../../plugin/types'
-import AwaitLock from '../engine/await-lock'
+import AwaitLock, { withLock } from '../engine/await-lock'
 import {
   AddressData,
   TransactionData,
@@ -411,14 +411,6 @@ export async function makeDataLayer(
    * and the second write would lose what the first one learned.
    */
   const lock = new AwaitLock()
-  const withLock = async <T>(work: () => Promise<T>): Promise<T> => {
-    await lock.acquireAsync()
-    try {
-      return await work()
-    } finally {
-      lock.release()
-    }
-  }
 
   /**
    * Merges an incoming transaction over whatever is stored.
@@ -561,7 +553,7 @@ export async function makeDataLayer(
 
   const dataLayer: DataLayer = {
     async clearAll(resetBalance): Promise<void> {
-      await withLock(async () => {
+      await withLock(lock, async () => {
         // The addresses go first: a clear that stops part way leaves none of
         // the heights that would keep the history from being fetched again.
         // The balance goes with them, since nothing would correct it later:
@@ -621,6 +613,7 @@ export async function makeDataLayer(
     async saveTransaction(args: SaveTransactionArgs): Promise<TransactionData> {
       const { known = {}, scriptPubkeys = [], tx } = args
       return await withLock(
+        lock,
         async () => await writeTransaction(tx, scriptPubkeys, [], known)
       )
     },
@@ -632,6 +625,7 @@ export async function makeDataLayer(
       utxos
     }) {
       return await withLock(
+        lock,
         async () => await writeTransaction(tx, scriptPubkeys, utxos, known)
       )
     },
@@ -696,7 +690,7 @@ export async function makeDataLayer(
     },
 
     async saveAddress(address: AddressData): Promise<void> {
-      await withLock(async () => await writeAddress(address))
+      await withLock(lock, async () => await writeAddress(address))
     },
 
     numAddressesByFormatPath(path: ChangePath): number {

@@ -45,7 +45,7 @@ import {
 } from '../network/blockbookApi'
 import { isElectrumUri } from '../network/BlockbookElectrum'
 import { WsTask, WsTaskAsyncGenerator } from '../network/Socket'
-import AwaitLock from './await-lock'
+import AwaitLock, { withLock } from './await-lock'
 import { CACHE_THROTTLE } from './constants'
 import { makeServerStates, ServerState, ServerStates } from './ServerStates'
 import { verifyOwnInputSignatures } from './util/verifyOwnInputSignatures'
@@ -883,18 +883,6 @@ interface CommonParams {
   utxoLock: AwaitLock
   /** Held from checking whether a transaction is stored until it is. */
   txLock: AwaitLock
-}
-
-const withLock = async <T>(
-  lock: AwaitLock,
-  work: () => Promise<T>
-): Promise<T> => {
-  await lock.acquireAsync()
-  try {
-    return await work()
-  } finally {
-    lock.release()
-  }
 }
 
 interface TaskCache {
