@@ -194,8 +194,8 @@ export const getReleasedInputs = (
 
 /**
  * The stored coins that change when these transactions take the place of
- * others, as they should be stored: those that the replaced transactions created are gone, and those
- * that nothing else spends are free again.
+ * others, as they should be stored: those that the replaced transactions
+ * created are gone, and those that nothing else spends are free again.
  *
  * The caller holds the UTXO lock until they are.
  */
