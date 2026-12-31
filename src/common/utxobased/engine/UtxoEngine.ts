@@ -67,6 +67,7 @@ import {
   getDroppedUtxos,
   getReleasedInputs,
   getReplacedUtxos,
+  isRuledOut,
   listScriptPubkeys
 } from './util/getReplacedUtxos'
 import { makeSweepKeyStore } from './util/makeSweepKeyStore'
@@ -962,14 +963,18 @@ export async function makeUtxoEngine(
             replacedTxid == null
               ? []
               : await dataLayer.fetchTransactions({ txId: replacedTxid })
-          // The send cannot confirm if the one it replaces is in a block, or if
-          // it spends a coin of a dropped transaction. Then it creates no
-          // coins, and leaves those it would spend alone:
-          const parentTxids = new Set(tx.inputs.map(input => input.txId))
+          // A send that cannot confirm creates no coins, and leaves those it
+          // would spend alone. One stored as pending has passed this before,
+          // and its coins are spent since:
           isDropped =
             tx.blockHeight <= 0 &&
-            ((replacedTx != null && replacedTx.blockHeight > 0) ||
-              (await dataLayer.fetchDroppedTxids([...parentTxids])).length > 0)
+            storedTx?.blockHeight !== 0 &&
+            (await isRuledOut(
+              dataLayer,
+              tx,
+              replacedTx,
+              metadata.state.lastSeenBlockHeight
+            ))
           if (isDropped) tx.blockHeight = -1
 
           const ownUtxos = isDropped

@@ -1213,6 +1213,78 @@ describe('overlapping sends', function () {
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
+    it('saves a send of a coin that a server lists again', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+      const kept = await fetchCoin(changeOf(replacement).id)
+
+      // The server still has the first send, so its change is there to spend:
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      state.coins.set(address, [{ coin: sent }])
+      notify(state, 'subscribeAddresses', {
+        address,
+        tx: wireTx(state.txs[0], 0)
+      })
+      await wakeEngine(state)
+      await waitFor('the change', async () =>
+        (await spendableCoins()).includes(sent.id)
+      )
+      const child = await makeSend(10000, [{ coin: await fetchCoin(sent.id) }])
+      // The second save finds the coin spent, by this same send:
+      for (let i = 0; i < 2; ++i) {
+        await engine.saveTx(child)
+        expect(await storedHeight(child.txid)).to.equal(0)
+        expect(await spendableCoins()).to.not.include(sent.id)
+      }
+
+      // The replacement confirms after all, which ends the coin and the send:
+      state.coins.set(address, [{ coin: kept }])
+      await confirmFirst(state, funds, replacement)
+      await waitFor(
+        'the send to go',
+        async () => (await storedHeight(child.txid)) === -1
+      )
+      await wakeEngine(state)
+      await expectWallet([
+        ...funds.slice(1).map(fundCoin),
+        changeOf(replacement)
+      ])
+    })
+
+    it('drops a second replacement when the first send has confirmed', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const sent = await fetchCoin(changeOf(send).id)
+      const first = await makeReplacement(send)
+      await engine.saveTx(first)
+      const second = await makeReplacement(first)
+
+      const { address } = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      state.coins.set(address, [{ coin: sent }])
+      await confirmFirst(state, funds, send)
+      await waitFor(
+        'the first replacement to go',
+        async () => (await storedHeight(first.txid)) === -1
+      )
+      await engine.saveTx(second)
+      expect(await storedHeight(second.txid)).to.equal(-1)
+      await wakeEngine(state)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
+    })
+
     it('restores a replaced send when a block has it', async function () {
       const [large] = makeFunds(100, [1], 1, 3 * COIN_VALUE)
       const funds = [...makeCoins(1), ...makeFunds(2, [2]), large]

@@ -92,28 +92,62 @@ export const findConflictingTxs = async (
   confirmedTxs: TransactionData[]
 ): Promise<ReplacedTxs> => {
   const confirmedTxids = new Set(confirmedTxs.map(tx => tx.txid))
-  const spentIds = listSpentIds(confirmedTxs)
-  const pendingTxs = filterUndefined(
-    await dataLayer.fetchTransactions({ blockHeight: 0 })
-  ).filter(tx => !confirmedTxids.has(tx.txid))
-  const conflictingTxs = pendingTxs.filter(tx =>
-    [...listSpentIds([tx])].some(id => spentIds.has(id))
-  )
-  return addDescendants(conflictingTxs, pendingTxs)
+  // A pending transaction can spend from a dropped one, if a server listed its
+  // coins again. So the search goes through those too:
+  const txs = filterUndefined([
+    ...(await dataLayer.fetchTransactions({ blockHeight: 0 })),
+    ...(await dataLayer.fetchTransactions({ blockHeight: -1 }))
+  ]).filter(tx => !confirmedTxids.has(tx.txid))
+  const found = addDescendants(findRivalTxs(txs, confirmedTxs), txs)
+
+  const isLive = (tx: TransactionData): boolean => tx.blockHeight !== -1
+  return {
+    replacedTxs: found.replacedTxs.some(isLive) ? found.replacedTxs : [],
+    otherTxs: found.otherTxs.filter(isLive)
+  }
 }
 
-/**
- * The dropped transactions that can still confirm in place of an unconfirmed
- * one, because the two spend the same coin.
- */
+/** Those of the first transactions that spend a coin that the others do. */
 export const findRivalTxs = (
-  droppedTxs: TransactionData[],
-  pendingTxs: TransactionData[]
+  txs: TransactionData[],
+  otherTxs: TransactionData[]
 ): TransactionData[] => {
-  const spentIds = listSpentIds(pendingTxs)
-  return droppedTxs.filter(tx =>
-    [...listSpentIds([tx])].some(id => spentIds.has(id))
-  )
+  const spentIds = listSpentIds(otherTxs)
+  return txs.filter(tx => [...listSpentIds([tx])].some(id => spentIds.has(id)))
+}
+
+/** How far back to look for a block that beat a send to its coins */
+const RIVAL_BLOCKS = 100
+
+/**
+ * Whether a send that is about to be saved can no longer confirm, since what it
+ * spends is gone. The caller holds the UTXO lock.
+ */
+export const isRuledOut = async (
+  dataLayer: DataLayer,
+  tx: TransactionData,
+  replacedTx: TransactionData | undefined,
+  chainHeight: number
+): Promise<boolean> => {
+  if (replacedTx != null && replacedTx.blockHeight > 0) return true
+
+  // A coin that is stored as unspent is there to spend, even if the wallet took
+  // the transaction that created it for dropped:
+  const utxos = await dataLayer.fetchUtxos({
+    utxoIds: tx.inputs.map(input => `${input.txId}_${input.outputIndex}`)
+  })
+  const takenInputs = tx.inputs.filter((_input, i) => utxos[i]?.spent !== false)
+  if (takenInputs.length === 0 && replacedTx?.blockHeight !== -1) return false
+
+  const parentTxids = new Set(takenInputs.map(input => input.txId))
+  const droppedTxids = await dataLayer.fetchDroppedTxids([...parentTxids])
+  if (droppedTxids.length > 0) return true
+
+  const confirmedTxs = await dataLayer.fetchTransactions({
+    blockHeight: Math.max(1, chainHeight - RIVAL_BLOCKS),
+    blockHeightMax: Number.MAX_SAFE_INTEGER
+  })
+  return findRivalTxs(filterUndefined(confirmedTxs), [tx]).length > 0
 }
 
 /**
@@ -128,6 +162,8 @@ export const getReleasedInputs = (
   const spentIds = listSpentIds(otherTxs)
   const out: TransactionDataInput[] = []
   for (const tx of replacedTxs) {
+    // One dropped before now gave its coins back then:
+    if (tx.blockHeight === -1) continue
     for (const input of tx.inputs) {
       if (replacedTxids.has(input.txId)) continue
       if (spentIds.has(`${input.txId}_${input.outputIndex}`)) continue

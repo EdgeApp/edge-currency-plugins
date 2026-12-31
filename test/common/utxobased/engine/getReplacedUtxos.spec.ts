@@ -34,10 +34,23 @@ describe('findConflictingTxs', function () {
   })
 
   const find = async (
-    pending: TransactionData[],
+    stored: TransactionData[],
     confirmed: TransactionData[]
   ): Promise<string[]> => {
-    const fakeDataLayer = { fetchTransactions: async () => pending }
+    const fakeDataLayer = {
+      async fetchTransactions({
+        blockHeight = 0,
+        blockHeightMax = blockHeight
+      }: {
+        blockHeight?: number
+        blockHeightMax?: number
+      }): Promise<TransactionData[]> {
+        return stored.filter(
+          tx =>
+            tx.blockHeight >= blockHeight && tx.blockHeight <= blockHeightMax
+        )
+      }
+    }
     // The only part it reads:
     const dataLayer = (fakeDataLayer as unknown) as DataLayer
     const { replacedTxs } = await findConflictingTxs(dataLayer, confirmed)
@@ -57,6 +70,17 @@ describe('findConflictingTxs', function () {
       'child',
       'grandchild'
     ])
+  })
+
+  it('finds what spends from a dropped one, and leaves the rest', async function () {
+    const loser = makeTx('loser', 'coin', -1)
+    const winner = makeTx('winner', 'coin', 5)
+    expect(
+      await find([loser, makeTx('child', 'loser')], [winner])
+    ).to.deep.equal(['loser', 'child'])
+    expect(
+      await find([loser, makeTx('child', 'loser', -1)], [winner])
+    ).to.deep.equal([])
   })
 
   it('ignores inputs that name no coin, as in private spends', async function () {
