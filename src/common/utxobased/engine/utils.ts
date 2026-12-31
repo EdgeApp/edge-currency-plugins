@@ -1,4 +1,5 @@
 import * as bs from 'biggystring'
+import { asJSON, asObject, asString } from 'cleaners'
 import { Disklet } from 'disklet'
 import { EdgeLog, EdgeParsedUri } from 'edge-core-js/types'
 
@@ -187,25 +188,35 @@ export type CurrencyFormatKeys = {
   [format in CurrencyFormat]?: string
 }
 
+const asKeyCacheFile = asJSON(asObject(asString))
+
 export const fetchOrDeriveXprivFromKeys = async (args: {
   privateKey: PrivateKey
   walletLocalEncryptedDisklet: Disklet
   coin: string
   log: EdgeLog
 }): Promise<CurrencyFormatKeys> => {
+  const { log, privateKey, walletLocalEncryptedDisklet: disklet } = args
   const filename = 'walletKeys.json'
   let keys: CurrencyFormatKeys
   try {
-    const data = await args.walletLocalEncryptedDisklet.getText(filename)
-    keys = JSON.parse(data)
-  } catch (e) {
+    keys = asKeyCacheFile(await disklet.getText(filename))
+    if (keys[privateKey.format] == null) {
+      throw new Error(`No ${privateKey.format} key`)
+    }
+  } catch (error: unknown) {
+    const listing = await disklet.list(filename).catch(() => undefined)
+    if (listing?.[filename] === 'file') {
+      // Without the error, because a parser's message can quote the file:
+      log.warn('Cannot use the cached wallet keys, so deriving them again')
+    }
     keys = deriveXprivFromKeys(args)
     // The file only saves deriving them again, so a failed write must not fail
     // the signing that asked:
-    await args.walletLocalEncryptedDisklet
+    await disklet
       .setText(filename, JSON.stringify(keys))
       .catch((error: unknown) => {
-        args.log.error('Cannot cache the derived wallet keys', error)
+        log.error('Cannot cache the derived wallet keys', error)
       })
   }
   return keys
