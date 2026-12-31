@@ -458,6 +458,78 @@ describe('pickNextTask with an answer from the server', function () {
     })
   })
 
+  describe('about a legacy coin whose transaction is not stored', function () {
+    /** Queues the coin, and picks tasks until the server is asked for it. */
+    const askForTransaction = async (
+      common: CommonParams
+    ): Promise<ReturnType<typeof pickNextTask>> => {
+      common.dataLayer.fetchTransactions = async () => [undefined]
+      await answerAddress(common, [coin('txid')])
+      Object.assign(common.taskCache.blockbookUtxoCache.txid_0, {
+        path: { format: 'bip44', changeIndex: 0 }
+      })
+      const task = pickNextTask(common, SERVER)
+      expect((await task.next()).value).to.equal('request')
+      return task
+    }
+
+    it("uses the server's transaction as its script", async function () {
+      const { common, saves } = makeCommon()
+      const task = await askForTransaction(common)
+      const response: unknown = {
+        txid: 'txid',
+        hex: 'c0ffee',
+        blockHeight: 5,
+        blockTime: 1700000000,
+        fees: '10',
+        vin: [],
+        vout: []
+      }
+      await task.next(response as never)
+      await drain(common)
+      expect(saves.length).to.equal(1)
+      expect(saves[0].save).to.deep.equal([
+        {
+          id: 'txid_0',
+          txid: 'txid',
+          vout: 0,
+          value: '1000',
+          scriptPubkey: 'script',
+          script: 'c0ffee',
+          redeemScript: undefined,
+          scriptType: 'p2pkh',
+          blockHeight: 5,
+          spent: false
+        }
+      ])
+    })
+
+    it('asks again when the server does not answer', async function () {
+      const timers = holdTimers()
+      const { common, saves } = makeCommon()
+      const task = await askForTransaction(common)
+      await task.throw(new Error('timeout'))
+      const { blockbookUtxoCache } = common.taskCache
+      expect(blockbookUtxoCache.txid_0.processing).to.equal(false)
+      expect(timers.length).to.equal(0)
+      expect(saves).to.deep.equal([])
+
+      const retry = await pickNextTask(common, SERVER).next()
+      expect(retry.value).to.equal('request')
+    })
+
+    it('forgets it when a newer answer has come for the address', async function () {
+      const { common, saves } = makeCommon()
+      const task = await askForTransaction(common)
+      // The coin is spent by the time the server is asked again:
+      await answerAddress(common, [])
+      await task.throw(new Error('timeout'))
+      expect(common.taskCache.blockbookUtxoCache).to.deep.equal({})
+      await drain(common)
+      expect(saves.map(({ save }) => save)).to.deep.equal([[]])
+    })
+  })
+
   it('repeats a query at once when the server does not answer', async function () {
     const timers = holdTimers()
     const { common } = makeCommon()
