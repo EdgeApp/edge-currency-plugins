@@ -3,6 +3,7 @@ import { Transaction } from 'altcoin-js'
 import { PluginInfo } from '../../../plugin/types'
 import { DataLayer } from '../../db/DataLayer'
 import { AddressData, TransactionData, UtxoData } from '../../db/types'
+import { makeUtxoId, NO_TXID } from '../../db/util/utxoId'
 import {
   BIP43PurposeTypeEnum,
   CannotVerifyInputError,
@@ -52,8 +53,6 @@ export interface VerifyOwnInputSignaturesArgs {
   tx: TransactionData
 }
 
-const ZERO_TXID = '0'.repeat(64)
-
 /**
  * The engine stores transactions as they are reported during sync. Before it
  * builds on one of those records (RBF acceleration rebuilds the spend from
@@ -73,7 +72,7 @@ export const verifyOwnInputSignatures = async (
   // One read of the UTXO table serves this check and the signature check
   // below:
   const outpointOf = (input: StoredInput): string =>
-    `${input.txId}_${input.outputIndex}`
+    makeUtxoId(input.txId, input.outputIndex)
   const utxosByOutpoint = new Map<string, UtxoData>()
   const utxos = await dataLayer.fetchUtxos({
     utxoIds: tx.inputs.map(outpointOf)
@@ -87,7 +86,7 @@ export const verifyOwnInputSignatures = async (
     utxo?: UtxoData
   }> = []
   for (const input of tx.inputs) {
-    if (input.txId === ZERO_TXID) continue // coinbase or private spend
+    if (input.txId === NO_TXID) continue
     const utxo = utxosByOutpoint.get(outpointOf(input))
     let address = await dataLayer.fetchAddress(input.scriptPubkey)
     if (address?.path == null) {

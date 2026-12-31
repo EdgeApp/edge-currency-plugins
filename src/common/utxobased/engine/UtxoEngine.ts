@@ -36,6 +36,7 @@ import {
 } from '../db/Models/TransactionData'
 import { TransactionData, UtxoData } from '../db/types'
 import { utxoFromTransactionDataInput } from '../db/util/utxo'
+import { makeUtxoId } from '../db/util/utxoId'
 import {
   asPrivateKey,
   asSafeWalletInfo,
@@ -771,7 +772,7 @@ export async function makeUtxoEngine(
         })
         if (childTx == null) throw new Error('transaction not found')
         const ownOutputs = await makeSpendDataLayer.fetchUtxos({
-          utxoIds: childTx.ourOuts.map(n => `${childTx.txid}_${n}`)
+          utxoIds: childTx.ourOuts.map(n => makeUtxoId(childTx.txid, n))
         })
         const unspentOutputs = ownOutputs.filter(
           (utxo): utxo is UtxoData => utxo != null && !utxo.spent

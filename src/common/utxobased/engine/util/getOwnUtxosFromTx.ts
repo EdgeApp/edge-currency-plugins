@@ -1,6 +1,7 @@
 import { EngineInfo } from '../../../plugin/types'
 import { DataLayer } from '../../db/DataLayer'
 import { TransactionData, UtxoData } from '../../db/types'
+import { makeUtxoId } from '../../db/util/utxoId'
 import { BIP43PurposeTypeEnum } from '../../keymanager/keymanager'
 import { getScriptTypeFromPurposeType, pathToPurposeType } from '../utils'
 
@@ -22,10 +23,10 @@ export const getOwnUtxosFromTx = async (
   // Spent UTXOs (Inputs)
   //
 
-  const inputUtxoIds = tx.inputs.map(
-    input => `${input.txId}_${input.outputIndex}`
+  const inputUtxoIds = tx.inputs.map(input =>
+    makeUtxoId(input.txId, input.outputIndex)
   )
-  const outputUtxoIds = tx.outputs.map(output => `${tx.txid}_${output.n}`)
+  const outputUtxoIds = tx.outputs.map(output => makeUtxoId(tx.txid, output.n))
   const storedUtxos = new Map<string, UtxoData>()
   for (const utxo of await dataLayer.fetchUtxos({
     utxoIds: [...inputUtxoIds, ...outputUtxoIds]
