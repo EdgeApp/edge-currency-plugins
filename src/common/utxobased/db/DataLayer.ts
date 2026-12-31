@@ -435,9 +435,8 @@ export async function makeDataLayer(
   /**
    * Reads one transaction as the chain reported it.
    *
-   * The core's own queries put the user's metadata and date on top, and leave
-   * the transaction out when that metadata cannot be read. The engine writes
-   * back what it loads, so it needs the document without them.
+   * The core's own queries put the user's metadata and date on top. The engine
+   * writes back what it loads, so it needs the document without them.
    */
   const readChainTx = async (
     txid: string
