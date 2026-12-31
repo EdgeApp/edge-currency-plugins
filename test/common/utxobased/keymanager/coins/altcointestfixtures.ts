@@ -292,6 +292,59 @@ export const fixtures: Fixture = {
       ]
     },
     {
+      // Made with a BIP32 script that uses only Python's standard library
+      name: 'pivx',
+      mnemonic:
+        'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+      seedToXPrivTests: [
+        {
+          xpriv:
+            'TDt9EdAbAJwCHwA69rQb4emEf1p6qFgS2XJwJ57kMuJCBDm5hSiVMKoihxShhFoKwqTH26h497zHHpEZ7SYEPWvwRGZVHH2fjJe96pExZUCyAQ3',
+          type: BIP43PurposeTypeEnum.Legacy
+        }
+      ],
+      xprivToXPubTests: [
+        {
+          xpriv:
+            'TDt9EdAbAJwCHwA69rQb4emEf1p6qFgS2XJwJ57kMuJCBDm5hSiVMKoihxShhFoKwqTH26h497zHHpEZ7SYEPWvwRGZVHH2fjJe96pExZUCyAQ3',
+          type: BIP43PurposeTypeEnum.Legacy,
+          xpub:
+            'ToEA6m5JcxaE72JyzLAvHoonWB3GgAxzt5jADQC9Pc43q4V3omj94DdKe98KkRgY2nqwbNHxWCceM3o62VhFVe7HCnAW7yBGEvfbfwrYsK3N7t7'
+        }
+      ],
+      xpubToPubkeyTests: [
+        {
+          xpub:
+            'ToEA6m5JcxaE72JyzLAvHoonWB3GgAxzt5jADQC9Pc43q4V3omj94DdKe98KkRgY2nqwbNHxWCceM3o62VhFVe7HCnAW7yBGEvfbfwrYsK3N7t7',
+          type: BIP43PurposeTypeEnum.Legacy,
+          bip44ChangeIndex: 0,
+          bip44AddressIndex: 0,
+          scriptType: ScriptTypeEnum.p2pkh,
+          addressType: AddressTypeEnum.p2pkh,
+          address: 'DPo9TNvPwy2ZfmVM3CRCxbBvh6NojguWXJ'
+        }
+      ],
+      wifToPrivateKeyTests: [
+        {
+          wifKey: 'YQr2iXLciNknVRhargCMK8caRng5fLZ9Jrgus2dvsKDfwi5XGdwd'
+        }
+      ],
+      addressToScriptPubkeyTests: [
+        {
+          address: 'DPo9TNvPwy2ZfmVM3CRCxbBvh6NojguWXJ',
+          scriptPubkey: '76a914cca48133ff2474bf4d9922e0cd8f72057fe47e5a88ac'
+        }
+      ],
+      xprivToWifTests: [
+        {
+          xpriv:
+            'TDt9EdAbAJwCHwA69rQb4emEf1p6qFgS2XJwJ57kMuJCBDm5hSiVMKoihxShhFoKwqTH26h497zHHpEZ7SYEPWvwRGZVHH2fjJe96pExZUCyAQ3',
+          type: BIP43PurposeTypeEnum.Legacy,
+          wifKey: 'YQr2iXLciNknVRhargCMK8caRng5fLZ9Jrgus2dvsKDfwi5XGdwd'
+        }
+      ]
+    },
+    {
       name: 'eboost',
       mnemonic:
         'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',

@@ -1,4 +1,3 @@
-import { Transaction } from 'altcoin-js'
 import { add, gt, sub } from 'biggystring'
 import { assert } from 'chai'
 import { makeMemoryDisklet } from 'disklet'
@@ -12,10 +11,10 @@ import {
   makeFakeIo
 } from 'edge-core-js'
 import { afterEach, before, beforeEach, describe, it } from 'mocha'
-import { base16 } from 'rfc4648'
 
 import edgeCorePlugins from '../../../../src/index'
 import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
+import { readTransaction, verifyInputs } from '../../../util/readTransaction'
 import { noOpCallbacks, testLog } from '../../../util/testLog'
 import { makeFakeNativeIo } from '../../../utils'
 import { key } from '../../plugin/CurrencyPlugin.fixtures/common'
@@ -37,8 +36,8 @@ const SPARE_MS = 2000
 /** Pays the hash 11…11, which is the outside address on every chain */
 const OUTSIDE_SCRIPT = `76a914${'11'.repeat(20)}88ac`
 
-const toHex = (bytes: ArrayLike<number>): string =>
-  base16.stringify(bytes).toLowerCase()
+/** These sign in ways that verifyInputs does not know */
+const UNVERIFIED_PLUGINS = ['bitcoincash', 'ecash', 'groestlcoin']
 
 interface StartedWallet {
   engine: EdgeCurrencyEngine
@@ -280,10 +279,12 @@ const receiveIncoming = async (
 
 /**
  * Builds, signs and broadcasts a spend that needs every coin in the wallet, and
- * checks it against the fixture and against what the server got. The coins add
- * up to the balance given, so the outputs and the fee must too.
+ * checks it against the fixture and against what the server got. Each input must
+ * be signed with the key of the coin it spends. The coins add up to the balance
+ * given, so the outputs and the fee must too.
  */
 const spendEverything = async (
+  { pluginId, blockbook }: WalletCaseFixture,
   { engine, server }: StartedWallet,
   keys: JsonObject,
   expected: SpendCase,
@@ -301,18 +302,31 @@ const spendEverything = async (
   assert.equal(sent.txid, txid)
   assert.equal(sent.networkFee, networkFee)
 
-  const { ins, outs } = Transaction.fromHex(signed.signedTx)
+  const tx = readTransaction(signed.signedTx)
   assert.sameMembers(
-    ins.map(({ hash, index }) => `${toHex([...hash].reverse())}:${index}`),
+    tx.inputs.map(({ txid, vout }) => `${txid}:${vout}`),
     inputs
   )
-  const payments = outs.filter(({ script }) => toHex(script) === OUTSIDE_SCRIPT)
+  if (!UNVERIFIED_PLUGINS.includes(pluginId)) {
+    const { incoming, transactions } = blockbook
+    const known = incoming == null ? transactions : [...transactions, incoming]
+    const coins = tx.inputs.map(({ txid, vout }) => {
+      const output = known.find(tx => tx.txid === txid)?.vout[vout]
+      if (output?.hex == null) throw new Error(`No coin ${txid}:${vout}`)
+      return { script: output.hex, value: output.value }
+    })
+    assert.deepEqual(
+      verifyInputs(tx, coins, pluginId),
+      coins.map(() => true)
+    )
+  }
+  const payments = tx.outputs.filter(({ script }) => script === OUTSIDE_SCRIPT)
   assert.deepEqual(
-    payments.map(({ value }) => String(value)),
+    payments.map(({ value }) => value),
     [nativeAmount]
   )
-  const total = outs.reduce(
-    (sum, { value }) => add(sum, String(value)),
+  const total = tx.outputs.reduce(
+    (sum, { value }) => add(sum, value),
     networkFee
   )
   assert.equal(total, balance)
@@ -489,6 +503,7 @@ describe('walletCases.spec', function () {
           const { networkFee, txid } = send
 
           const sent = await spendEverything(
+            fixture,
             wallet,
             keys,
             send,
@@ -591,7 +606,13 @@ describe('walletCases.spec', function () {
           const balance = await receiveIncoming(fixture, wallet)
           assert.isTrue(gt(unconfirmedSpend.nativeAmount, fixture.balance))
 
-          await spendEverything(wallet, keys, unconfirmedSpend, balance)
+          await spendEverything(
+            fixture,
+            wallet,
+            keys,
+            unconfirmedSpend,
+            balance
+          )
         })
       }
     })
