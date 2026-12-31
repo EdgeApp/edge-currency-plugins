@@ -2,7 +2,6 @@ import { expect } from 'chai'
 import { makeMemoryDisklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
-  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeTxDatabase,
   JsonObject,
@@ -12,7 +11,8 @@ import {
 import { dataLayerTables } from '../../../../src/common/utxobased/db/DataLayer'
 import { AddressData } from '../../../../src/common/utxobased/db/types'
 import edgeCorePlugins from '../../../../src/index'
-import { noOp, testLog } from '../../../util/testLog'
+import { noOpCallbacks } from '../../../util/engineCallbacks'
+import { testLog } from '../../../util/testLog'
 import {
   makeFakeIo,
   makeFakeNativeIo,
@@ -25,24 +25,6 @@ const WALLET_TYPE = 'wallet:litecoin'
 // Litecoin's default wallet format is bip49, so every receive address sits
 // on this branch:
 const FIRST_PATH = { format: 'bip49', changeIndex: 0, addressIndex: 0 }
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onSubscribeAddresses: noOp,
-  onSyncStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
-}
 
 describe('UtxoEngineProcessor address repair', function () {
   this.timeout(20000)
@@ -82,7 +64,7 @@ describe('UtxoEngineProcessor address repair', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: '!' },
       {
-        callbacks,
+        callbacks: noOpCallbacks,
         log: testLog,
         legacyDisklet: makeReadOnlyDisklet(makeMemoryDisklet()),
         walletLocalEncryptedDisklet: makeMemoryDisklet(),

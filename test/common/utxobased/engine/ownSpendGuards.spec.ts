@@ -51,6 +51,8 @@ import {
   xprivToPrivateKey
 } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
+import { RECIPIENT_ADDRESS } from '../../../util/addresses'
+import { noOpCallbacks } from '../../../util/engineCallbacks'
 import {
   accountInfo,
   FakeBlockbook,
@@ -74,8 +76,6 @@ const WALLET_ID = '!'
 // The id the wallet's in-memory database is opened under:
 const WALLET_DATABASE_ID = Buffer.alloc(32, 0x44).toString('base64')
 
-// An address this wallet does not control; the recipient of the spends below.
-const RECIPIENT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
 const PREV_TXID =
   '8b26fa4d0238788ffc3a7d96e4169acf6fe993a28791e9e748819ac216ee85b3'
 const OTHER_PREV_TXID =
@@ -100,24 +100,6 @@ const CHANGE_PATH: AddressPath = {
   format: 'bip84',
   changeIndex: 1,
   addressIndex: 0
-}
-
-const callbacks: EdgeCurrencyEngineCallbacks = {
-  onAddressChanged: noOp,
-  onAddressesChecked: noOp,
-  onBalanceChanged: noOp,
-  onBlockHeightChanged: noOp,
-  onNewTokens: noOp,
-  onSeenTxCheckpoint: noOp,
-  onStakingStatusChanged: noOp,
-  onSubscribeAddresses: noOp,
-  onSyncStatusChanged: noOp,
-  onTokenBalanceChanged: noOp,
-  onTransactions: noOp,
-  onTransactionsChanged: noOp,
-  onTxidsChanged: noOp,
-  onUnactivatedTokenIdsChanged: noOp,
-  onWcNewContractCall: noOp
 }
 
 /** The stored record a sync would build from a reported transaction */
@@ -274,7 +256,7 @@ describe('own-spend guards in the engine', function () {
     await plugin.makeCurrencyEngine(
       { type: WALLET_TYPE, keys, id: WALLET_ID },
       {
-        callbacks: { ...callbacks, ...overrides },
+        callbacks: { ...noOpCallbacks, ...overrides },
         log,
         legacyDisklet: makeReadOnlyDisklet(files),
         walletLocalEncryptedDisklet: makeMemoryDisklet(),
