@@ -11,6 +11,7 @@ import {
 } from 'cleaners'
 import { EdgeLog } from 'edge-core-js/types'
 
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { EngineEmitter } from '../../plugin/EngineEmitter'
 import { PluginInfo } from '../../plugin/types'
 import { UtxoInitOptions } from '../engine/types'
@@ -135,7 +136,7 @@ export function makeBlockbookElectrum(
     socketEmitter,
     walletId
   } = config
-  log(`makeBlockbookElectrum with uri ${connectionUri}`)
+  log(`makeBlockbookElectrum with uri ${sanitizeServerUri(connectionUri)}`)
 
   const addressToScriptHash = (address: string): string => {
     const scriptPubkey = addressToScriptPubkey({

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- changed: Log less when a broadcast fails: the transaction ID, the hex and each server's error.
+- fixed: Log messages, error messages and `dumpData` show a server address as its scheme, host and port only.
+
 ## 3.18.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

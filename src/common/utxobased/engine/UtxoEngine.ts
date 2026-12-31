@@ -20,6 +20,10 @@ import {
 } from 'edge-core-js'
 
 import { filterUndefined } from '../../../util/filterUndefined'
+import {
+  BLOCKBOOK_ERROR_PREFIX,
+  sanitizeServerUri
+} from '../../../util/sanitizeServerUri'
 import { unixTime } from '../../../util/unixTime'
 import { calcReplacementFeeRate } from '../../fees/calcReplacementFeeRate'
 import { makeFees } from '../../fees/makeFees'
@@ -487,12 +491,14 @@ export async function makeUtxoEngine(
         )
         if (typeof paymentAck === 'undefined') {
           throw new Error(
-            `Error when sending to ${otherParams.paymentProtocolInfo.paymentUrl}`
+            `Error when sending to ${sanitizeServerUri(
+              otherParams.paymentProtocolInfo.paymentUrl
+            )}`
           )
         }
       }
       const id = await engineProcessor.broadcastTx(transaction).catch(err => {
-        if (String(err).includes('Error: Blockbook Error: -26: dust')) {
+        if (String(err).includes(`Error: ${BLOCKBOOK_ERROR_PREFIX}-26: dust`)) {
           throw new DustSpendError()
         }
         throw err

@@ -7,12 +7,14 @@ type CommonParams = Parameters<typeof pickNextTask>[0]
 describe('pickNextTask with addresses Electrum answered', function () {
   const makeCommon = (): {
     common: CommonParams
+    lines: string[]
     reopened: string[][]
   } => {
+    const lines: string[] = []
     const reopened: string[][] = []
     const fakeCommon = {
       electrumHistoryAddresses: new Set(['address-1', 'address-2']),
-      log: () => undefined,
+      log: (line: string) => lines.push(line),
       reopenAddresses: (addresses: Iterable<string>): number => {
         reopened.push([...addresses])
         return reopened[reopened.length - 1].length
@@ -32,7 +34,8 @@ describe('pickNextTask with addresses Electrum answered', function () {
       }
     }
     // Only the parts pickNextTask reads before it subscribes to blocks:
-    return { common: (fakeCommon as unknown) as CommonParams, reopened }
+    const common = (fakeCommon as unknown) as CommonParams
+    return { common, lines, reopened }
   }
 
   it('leaves them alone while an Electrum server picks tasks', async function () {
@@ -48,11 +51,17 @@ describe('pickNextTask with addresses Electrum answered', function () {
   })
 
   it('re-queues them once a Blockbook server picks a task', async function () {
-    const { common, reopened } = makeCommon()
+    const { common, lines, reopened } = makeCommon()
 
-    await pickNextTask(common, 'wss://blockbook.example.com/websocket').next()
+    await pickNextTask(
+      common,
+      'wss://user:middle@blockbook.example.com/suffix'
+    ).next()
 
     expect(reopened).to.deep.equal([['address-1', 'address-2']])
     expect(common.electrumHistoryAddresses.size).to.equal(0)
+    expect(lines).to.deep.equal([
+      'wss://blockbook.example.com re-queued 2 addresses Electrum answered'
+    ])
   })
 })

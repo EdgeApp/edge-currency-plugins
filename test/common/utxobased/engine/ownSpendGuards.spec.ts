@@ -508,7 +508,7 @@ describe('own-spend guards in the engine', function () {
         address,
         cacheItem: { processing: true, path: RECEIVE_PATH, blockHeight: 0 },
         serverState: { blockHeight: 0, addresses: new Set<string>() },
-        serverUri: 'wss://blockbook.example.com/websocket'
+        serverUri: 'wss://user:middle@blockbook.example.com/suffix'
       }
       const task = processAddressForTransactions(
         common,
@@ -546,7 +546,9 @@ describe('own-spend guards in the engine', function () {
       ])
       expect(await isStored(dataLayer, hex)).to.equal(false)
       expect(warnings.length).to.equal(1)
-      expect(warnings[0]).to.match(/Ignoring unconfirmed transaction/)
+      expect(warnings[0]).to.match(
+        /^Ignoring unconfirmed transaction \w+ from wss:\/\/blockbook\.example\.com: /
+      )
     })
 
     it('records a confirmed spend without checking it', async function () {

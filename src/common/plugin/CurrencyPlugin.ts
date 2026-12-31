@@ -95,7 +95,8 @@ export function makeCurrencyPlugin(
       try {
         pluginState.infoPayload = asInfoPayload(infoPayload)
       } catch (_) {
-        log.warn('invalid infoPayload', infoPayload)
+        // Which payload it was is not needed here:
+        log.warn('invalid infoPayload')
       }
     }
   }

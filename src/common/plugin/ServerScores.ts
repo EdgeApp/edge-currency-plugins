@@ -3,6 +3,7 @@
 import { asBoolean, asMaybe, asNumber, asObject, asString } from 'cleaners'
 import { EdgeLog } from 'edge-core-js/types'
 
+import { sanitizeServerUri } from '../../util/sanitizeServerUri'
 import { getUriKeyParams } from '../../util/uriKeyParams'
 
 export type ServerInfo = ReturnType<typeof asServerInfo>
@@ -136,7 +137,7 @@ export class ServerScores {
       const score = s.serverScore.toString()
       const response = s.responseTime.toString()
       const numResponse = s.numResponseTimes.toString()
-      const url = s.serverUrl
+      const url = sanitizeServerUri(s.serverUrl)
       this.log(`ServerInfo ${score} ${response}ms ${numResponse} ${url}`)
     }
     this.log('**************************')
@@ -161,7 +162,9 @@ export class ServerScores {
     }
 
     this.log(
-      `${serverUrl}: score UP to ${serverInfo.serverScore} ${responseTimeMilliseconds}ms`
+      `${sanitizeServerUri(serverUrl)}: score UP to ${
+        serverInfo.serverScore
+      } ${responseTimeMilliseconds}ms`
     )
     this.onDirtyServer(serverUrl)
   }
@@ -175,7 +178,7 @@ export class ServerScores {
     if (currentTime - this.lastScoreUpTime > 60000) {
       // It has been over 1 minute since we got an up-vote for any server.
       // Assume the network is down and don't penalize anyone for now
-      this.log(`${serverUrl}: score DOWN cancelled`)
+      this.log(`${sanitizeServerUri(serverUrl)}: score DOWN cancelled`)
       return
     }
     const serverInfo: ServerInfo = servers[serverUrl]
@@ -188,7 +191,9 @@ export class ServerScores {
       this.setResponseTime(servers, serverUrl, 9999)
     }
 
-    this.log(`${serverUrl}: score DOWN to ${serverInfo.serverScore}`)
+    this.log(
+      `${sanitizeServerUri(serverUrl)}: score DOWN to ${serverInfo.serverScore}`
+    )
     this.onDirtyServer(serverUrl)
   }
 
