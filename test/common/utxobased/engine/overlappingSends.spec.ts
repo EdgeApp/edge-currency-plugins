@@ -241,7 +241,8 @@ describe('overlapping sends', function () {
   const makeFunds = (
     seed: number,
     addressIndexes: number[],
-    blockHeight: number = 1
+    blockHeight: number = 1,
+    value: number = COIN_VALUE
   ): Fund[] => {
     const tx = new Transaction()
     tx.version = 2
@@ -250,7 +251,7 @@ describe('overlapping sends', function () {
       index => walletTools.getScriptPubkey(receivePath(index)).scriptPubkey
     )
     for (const script of scripts) {
-      tx.addOutput(Buffer.from(script, 'hex'), COIN_VALUE)
+      tx.addOutput(Buffer.from(script, 'hex'), value)
     }
     const txid = tx.getId()
     const record: TransactionData = {
@@ -266,13 +267,13 @@ describe('overlapping sends', function () {
           outputIndex: 0,
           scriptPubkey: walletTools.addressToScriptPubkey(RECIPIENT_ADDRESS),
           sequence: 0xffffffff,
-          amount: String(COIN_VALUE * scripts.length)
+          amount: String(value * scripts.length)
         }
       ],
       outputs: scripts.map((scriptPubkey, n) => ({
         n,
         scriptPubkey,
-        amount: String(COIN_VALUE)
+        amount: String(value)
       })),
       ourIns: [],
       ourOuts: [],
@@ -284,7 +285,7 @@ describe('overlapping sends', function () {
         id: `${txid}_${vout}`,
         txid,
         vout,
-        value: String(COIN_VALUE),
+        value: String(value),
         scriptPubkey,
         script: scriptPubkey,
         scriptType: ScriptTypeEnum.p2wpkh,
@@ -355,7 +356,7 @@ describe('overlapping sends', function () {
       })
       balances.set(
         coin.scriptPubkey,
-        (balances.get(coin.scriptPubkey) ?? 0) + COIN_VALUE
+        (balances.get(coin.scriptPubkey) ?? 0) + Number(coin.value)
       )
     }
     for (const [scriptPubkey, balance] of balances) {
@@ -369,11 +370,11 @@ describe('overlapping sends', function () {
     }
 
     engine = await makeEngine()
-    await waitFor(
-      'the starting balance',
-      () => balance() === funds.length * COIN_VALUE
-    )
+    await waitFor('the starting balance', () => balance() === totalOf(funds))
   }
+
+  const totalOf = (funds: Fund[]): number =>
+    funds.reduce((sum, { coin }) => sum + Number(coin.value), 0)
 
   const balance = (): number => Number(engine.getBalance({ tokenId: null }))
 
@@ -514,6 +515,17 @@ describe('overlapping sends', function () {
     await Promise.all([saveA, saveB])
 
     await expectWallet([changeOf(sendB)])
+  })
+
+  it('saves a send after the wallet pauses before it has synced', async function () {
+    const funds = makeCoins(3)
+    await loadWallet(funds)
+    const send = await makeSend(SEND_VALUE, [funds[0]])
+
+    await engine.killEngine()
+    await engine.saveTx(send)
+
+    await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
   })
 
   describe('with a server', function () {
