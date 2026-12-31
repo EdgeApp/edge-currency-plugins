@@ -1,4 +1,6 @@
+import * as chai from 'chai'
 import { assert } from 'chai'
+import chaiAsPromised from 'chai-as-promised'
 import { makeMemoryDisklet } from 'disklet'
 import {
   EdgeCorePlugin,
@@ -17,6 +19,8 @@ import {
   makeRecordingLog
 } from '../../utils'
 import { fixtures } from './CurrencyPlugin.fixtures/index'
+
+chai.use(chaiAsPromised)
 
 describe('old plugin files', function () {
   const FILES = ['serverCache.json', 'fees.json']
