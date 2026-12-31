@@ -241,8 +241,10 @@ export interface DataLayer {
   ) => Promise<void>
   dumpData: () => Promise<DumpDataReturn[]>
 
-  // fetch either all UTXOs if the array is empty or as selected from an array
-  // of UTXO ids
+  /**
+   * Every UTXO, or the ones at `scriptPubkey`, or the ones in `utxoIds`. An
+   * empty id list selects none.
+   */
   fetchUtxos: (args: FetchUtxosArgs) => Promise<Array<UtxoData | undefined>>
 
   saveTransaction: (args: SaveTransactionArgs) => Promise<TransactionData>
@@ -596,18 +598,19 @@ export async function makeDataLayer(
     },
 
     async fetchUtxos(args): Promise<Array<UtxoData | undefined>> {
-      const { scriptPubkey, utxoIds = [] } = args
+      const { scriptPubkey, utxoIds } = args
+      if (utxoIds?.length === 0) return []
 
       if (scriptPubkey != null) {
         const byScript = (await db.findRows('utxo', {
           equals: { '$.scriptPubkey': scriptPubkey }
         })) as UtxoData[]
-        if (utxoIds.length === 0) return byScript
+        if (utxoIds == null) return byScript
         const wanted = new Set(utxoIds)
         return byScript.filter(utxo => wanted.has(utxo.id))
       }
 
-      if (utxoIds.length === 0) {
+      if (utxoIds == null) {
         return (await db.findRows('utxo', {})) as UtxoData[]
       }
 

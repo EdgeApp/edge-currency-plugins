@@ -366,11 +366,7 @@ export async function makeUtxoEngine(
         freshAddress.segwitAddress ?? freshAddress.publicAddress
 
       // Get all current UTXOs:
-      const currentUtxos = filterUndefined(
-        await dataLayer.fetchUtxos({
-          utxoIds: []
-        })
-      )
+      const currentUtxos = filterUndefined(await dataLayer.fetchUtxos({}))
         // Exclude all UTXOs which are from the replaced tx, because
         // they wont be valid.
         .filter(utxo => utxo.txid !== replacedTxid)
@@ -693,8 +689,7 @@ export async function makeUtxoEngine(
         txOptions.utxos ??
         filterUndefined(
           (await makeSpendDataLayer.fetchUtxos({
-            scriptPubkey: utxoScriptPubkey,
-            utxoIds: []
+            scriptPubkey: utxoScriptPubkey
           })) as UtxoData[]
         )
 
@@ -774,13 +769,9 @@ export async function makeUtxoEngine(
           txId: txOptions.CPFP
         })
         if (childTx == null) throw new Error('transaction not found')
-        // An empty id list would fetch every coin in the wallet:
-        const ownOutputs =
-          childTx.ourOuts.length === 0
-            ? []
-            : await makeSpendDataLayer.fetchUtxos({
-                utxoIds: childTx.ourOuts.map(n => `${childTx.txid}_${n}`)
-              })
+        const ownOutputs = await makeSpendDataLayer.fetchUtxos({
+          utxoIds: childTx.ourOuts.map(n => `${childTx.txid}_${n}`)
+        })
         const unspentOutputs = ownOutputs.filter(
           (utxo): utxo is UtxoData => utxo != null && !utxo.spent
         )
@@ -1209,9 +1200,9 @@ export async function makeUtxoEngine(
                   try {
                     await processor.stop()
 
-                    const tmpUtxos = (await tmpDataLayer.fetchUtxos({
-                      utxoIds: []
-                    })) as UtxoData[]
+                    const tmpUtxos = (await tmpDataLayer.fetchUtxos(
+                      {}
+                    )) as UtxoData[]
                     if (tmpUtxos === null || tmpUtxos.length < 1) {
                       throw new Error('Private key has no funds')
                     }
