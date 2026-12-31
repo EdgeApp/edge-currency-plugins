@@ -293,7 +293,7 @@ describe('DataLayer utxo tests', () => {
     }
     await dataLayer.updateUtxos({ remove: [], save: [utxo1] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([utxo1])
     })
     // Fetch one
@@ -315,7 +315,7 @@ describe('DataLayer utxo tests', () => {
     }
     await dataLayer.updateUtxos({ remove: [], save: [utxo2] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([utxo1, utxo2])
     })
     // Fetch two
@@ -338,6 +338,27 @@ describe('DataLayer utxo tests', () => {
       })
   })
 
+  it('fetches no utxo for an empty id list', async () => {
+    const dataLayer = await makeFreshDataLayer()
+    const utxo: UtxoData = {
+      id: 'utxo000001',
+      txid: 'utxo000001',
+      vout: 0,
+      value: '1',
+      scriptPubkey: 'pubkey',
+      script: 'script',
+      scriptType: ScriptTypeEnum.p2pkh,
+      blockHeight: 0,
+      spent: false
+    }
+    await dataLayer.updateUtxos({ remove: [], save: [utxo] })
+    const { scriptPubkey } = utxo
+    expect(await dataLayer.fetchUtxos({ utxoIds: [] })).eql([])
+    expect(await dataLayer.fetchUtxos({ scriptPubkey, utxoIds: [] })).eql([])
+    expect(await dataLayer.fetchUtxos({ scriptPubkey })).eql([utxo])
+    expect(await dataLayer.fetchUtxos({})).eql([utxo])
+  })
+
   it('update utxo in baselets', async () => {
     const { dataLayer } = await makeFixtures()
 
@@ -355,7 +376,7 @@ describe('DataLayer utxo tests', () => {
     }
     await dataLayer.updateUtxos({ remove: [], save: [utxoOriginal] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([utxoOriginal])
     })
     // Fetch one
@@ -377,7 +398,7 @@ describe('DataLayer utxo tests', () => {
     }
     await dataLayer.updateUtxos({ remove: [], save: [utxoUpdated] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([utxoUpdated])
     })
     // Fetch one
@@ -403,7 +424,7 @@ describe('DataLayer utxo tests', () => {
     }
     await dataLayer.updateUtxos({ remove: [], save: [utxo] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([utxo])
     })
     // Fetch all
@@ -420,7 +441,7 @@ describe('DataLayer utxo tests', () => {
     // Remove utxo
     await dataLayer.updateUtxos({ remove: ['utxo000001'], save: [] })
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls([])
     })
     // Fetch one
@@ -500,7 +521,7 @@ describe('DataLayer utxo tests', () => {
       await dataLayer.updateUtxos({ remove: [], save: [utxo] })
     }
     // Fetch all
-    await dataLayer.fetchUtxos({ utxoIds: [] }).then(utxos => {
+    await dataLayer.fetchUtxos({}).then(utxos => {
       expect(utxos).to.eqls(utxos)
     })
 

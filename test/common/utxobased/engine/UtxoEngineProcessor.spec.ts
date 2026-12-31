@@ -4,6 +4,8 @@ import {
   EngineEmitter,
   EngineEvent
 } from '../../../../src/common/plugin/EngineEmitter'
+import { makeDataLayer } from '../../../../src/common/utxobased/db/DataLayer'
+import { UtxoData } from '../../../../src/common/utxobased/db/types'
 import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
 import {
   makeUtxoEngineProcessor,
@@ -12,8 +14,10 @@ import {
   UtxoEngineProcessorConfig
 } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
 import { info as bitcoin } from '../../../../src/common/utxobased/info/bitcoin'
+import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 import { makeFailureReporter } from '../../../../src/util/failureReporter'
-import { makeFakeIo, makeRecordingLog } from '../../../utils'
+import { testLog } from '../../../util/testLog'
+import { makeFakeIo, makeRecordingLog, makeWalletTables } from '../../../utils'
 
 type RecordedLine = ReturnType<typeof makeRecordingLog>['lines'][number]
 type CommonParams = Parameters<typeof pickNextTask>[0]
@@ -537,6 +541,53 @@ describe('pickNextTask with an answer from the server', function () {
           save: [{ id: 'txid_1', value: '1000', blockHeight: 800000 }]
         }
       ])
+    })
+
+    it('changes no other coin when it makes none', async function () {
+      const walletId = Buffer.alloc(32, 0x55).toString('base64')
+      const dataLayer = await makeDataLayer({
+        txDatabase: await makeWalletTables({ walletId, pluginId: 'bitcoin' }),
+        log: testLog,
+        walletId,
+        pluginId: 'bitcoin'
+      })
+      const stored = (id: string): UtxoData => ({
+        id: `${id}_0`,
+        txid: id,
+        vout: 0,
+        value: '1000',
+        scriptPubkey: 'script',
+        script: 'script',
+        scriptType: ScriptTypeEnum.p2wpkh,
+        blockHeight: 5,
+        spent: false
+      })
+      await dataLayer.updateUtxos({
+        remove: [],
+        save: [stored('parent'), stored('other')]
+      })
+      const { common } = makeCommon({
+        ...dataLayer,
+        saveTransaction: async () => {
+          // The coins are what this test checks, and they come first:
+          throw new Error('stop here')
+        }
+      })
+      holdTimers()
+      common.taskCache.transactionUpdateCache.txid = { processing: false }
+      const task = pickNextTask(common, SERVER)
+      await task.next()
+      const response: unknown = {
+        txid: 'txid',
+        hex: '',
+        blockHeight: 800000,
+        blockTime: 1700000000,
+        fees: '10',
+        vin: [{ n: 0, txid: 'parent', vout: 0, value: '1000', addresses: [] }],
+        vout: []
+      }
+      await task.next(response as never)
+      expect(await dataLayer.fetchUtxos({})).to.deep.equal([stored('other')])
     })
 
     it('changes nothing until it confirms', async function () {

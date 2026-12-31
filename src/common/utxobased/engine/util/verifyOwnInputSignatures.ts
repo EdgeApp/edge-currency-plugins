@@ -71,17 +71,15 @@ export const verifyOwnInputSignatures = async (
   // Which inputs are ours? Decide from our own tables: the address recorded
   // for the input, or the outpoint itself if it is a UTXO we hold.
   // One read of the UTXO table serves this check and the signature check
-  // below (an empty id list would fetch the whole table, hence the guard):
+  // below:
   const outpointOf = (input: StoredInput): string =>
     `${input.txId}_${input.outputIndex}`
   const utxosByOutpoint = new Map<string, UtxoData>()
-  if (tx.inputs.length > 0) {
-    const utxos = await dataLayer.fetchUtxos({
-      utxoIds: tx.inputs.map(outpointOf)
-    })
-    for (const utxo of utxos) {
-      if (utxo != null) utxosByOutpoint.set(utxo.id, utxo)
-    }
+  const utxos = await dataLayer.fetchUtxos({
+    utxoIds: tx.inputs.map(outpointOf)
+  })
+  for (const utxo of utxos) {
+    if (utxo != null) utxosByOutpoint.set(utxo.id, utxo)
   }
   const ownInputs: Array<{
     input: StoredInput
