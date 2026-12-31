@@ -990,6 +990,79 @@ describe('DataLayer atomic writes', () => {
     expect(saved.feeRateUsed).eql(known.feeRateUsed)
   })
 
+  it('keeps a stored send whose metadata the core cannot read', async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+    const { getTxs } = txDatabase
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    const tx = (): TransactionData => ({
+      ...makeTx('tx1'),
+      blockHeight: 0,
+      inputs: [{ ...input1, amount: '1000' }],
+      outputs: [{ ...output1, amount: '400' }]
+    })
+    await dataLayer.saveTransaction({
+      tx: tx(),
+      scriptPubkeys: ['pubkeyin1', 'pubkeyout1'],
+      known: { memos: [{ type: 'text' as const, value: 'rent' }] }
+    })
+
+    // The core leaves such a transaction out of its queries:
+    txDatabase.getTxs = async () => []
+    const [fetched] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(fetched?.ourAmount).eql('-600')
+
+    await dataLayer.saveTransaction({
+      tx: { ...tx(), blockHeight: 7 },
+      scriptPubkeys: ['pubkeyout1']
+    })
+    expect(dataLayer.numTransactions()).eql(1)
+
+    txDatabase.getTxs = getTxs
+    const [saved] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(saved?.blockHeight).eql(7)
+    expect(saved?.ourAmount).eql('-600')
+    expect(saved?.ourIns).eql(['0'])
+    expect(saved?.memos?.map(memo => memo.value)).eql(['rent'])
+    const [edgeTx] = await txDatabase.getTxs({ txids: ['tx1'] })
+    expect(edgeTx.isSend).eql(true)
+    expect(edgeTx.nativeAmounts.get(null)).eql('-600')
+  })
+
+  it("keeps the chain's date when the metadata has an earlier one", async () => {
+    const walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
+    const { getTxs } = txDatabase
+    const dataLayer = await makeDataLayer({
+      txDatabase,
+      log: testLog,
+      walletId,
+      pluginId: 'bitcoin'
+    })
+    await dataLayer.saveTransaction({ tx: makeTx('tx1') })
+
+    // The core's queries answer with the earlier of the two dates:
+    txDatabase.getTxs = async query =>
+      (await getTxs(query)).map(tx => ({
+        ...tx,
+        date: new Date(4000).toISOString()
+      }))
+    const [fetched] = await dataLayer.fetchTransactions({ txId: 'tx1' })
+    expect(fetched?.date).eql(10)
+    await dataLayer.saveTransaction({
+      tx: { ...makeTx('tx1'), blockHeight: 7 }
+    })
+
+    const [saved] = await getTxs({ txids: ['tx1'] })
+    expect(saved.blockHeight).eql(7)
+    expect(saved.date).eql(new Date(10_000).toISOString())
+  })
+
   it('leaves out and logs a transaction with no detail row', async () => {
     const walletId = Buffer.alloc(32, 0x11).toString('base64')
     const txDatabase = await makeWalletTables({ walletId, pluginId: 'bitcoin' })
