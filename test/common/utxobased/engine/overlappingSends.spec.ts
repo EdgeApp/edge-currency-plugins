@@ -823,5 +823,37 @@ describe('overlapping sends', function () {
       )
       await expectWallet([...left.map(fundCoin), changeOf(replacement)])
     })
+
+    it('saves a send while a resync clears the wallet', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const { address } = walletTools.getAddress(receivePath(0))
+      // The server knows the send by now:
+      state.coins.set(address, funds.slice(1))
+
+      const held = holdWrite(txDatabase, ({ removeRows = [] }) =>
+        removeRows.some(({ table }) => table === 'address')
+      )
+      const resync = engine.resyncBlockchain()
+      await held.reached
+      // The save starts with every row in place, and the cleared wallet has
+      // none until the resync derives its addresses again:
+      const save = engine.saveTx(send)
+      await snooze(50)
+      const deriving = holdAddress(txDatabase, funds[0].coin.scriptPubkey)
+      held.release()
+      await deriving.reached
+      await snooze(50)
+      deriving.release()
+      await Promise.all([resync, save])
+
+      const [stored] = await dataLayer.fetchTransactions({ txId: send.txid })
+      expect(stored?.txid).to.equal(send.txid)
+      await waitFor('the wallet to fill', () => balance() >= 2 * COIN_VALUE)
+      const coins = await spendableCoins()
+      expect(coins).to.include.members(funds.slice(1).map(f => f.coin.id))
+      expect(coins).to.not.include(funds[0].coin.id)
+    })
   })
 })
