@@ -872,7 +872,9 @@ const dropConflictingTxs = async (
   const droppedTxids = replacedTxs.map(tx => tx.txid)
   await dataLayer.dropTransactions({ txids: droppedTxids, utxos })
 
-  const scriptPubkeys = listScriptPubkeys([...replacedTxs, ...confirmedTxs])
+  // A page of history has many more that are no part of this:
+  const winners = findRivalTxs(confirmedTxs, replacedTxs)
+  const scriptPubkeys = listScriptPubkeys([...replacedTxs, ...winners])
   sendLog.add({ droppedTxids, scriptPubkeys })
   return { droppedTxids, scriptPubkeys, utxos }
 }

@@ -1213,6 +1213,40 @@ describe('overlapping sends', function () {
       await expectWallet([...funds.slice(1).map(fundCoin), changeOf(send)])
     })
 
+    it('asks only about the addresses of a conflict', async function () {
+      const funds = makeCoins(3)
+      const [other] = makeFunds(210, [4])
+      const state = await syncWallet([...funds, other])
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(replacement)
+
+      // One page of history has the send, and one that is no part of this:
+      const { address } = walletTools.getAddress(receivePath(0))
+      const tx = fromEdgeTransaction(send)
+      state.coins.set(address, funds.slice(1))
+      state.minedHeight = 800001
+      state.history.set(address, [tx, other.tx])
+      const before = server.requests.length
+      notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 800001) })
+      await waitFor(
+        'the replacement to go',
+        async () => (await storedHeight(replacement.txid)) === -1
+      )
+      await wakeEngine(state)
+      const asked = server.requests
+        .slice(before)
+        .filter(({ method }) => method === 'getAccountUtxo')
+        .map(({ params }) => params.descriptor)
+      const change = walletTools.getAddress({
+        ...receivePath(0),
+        changeIndex: 1
+      })
+      expect(asked).to.include(change.address)
+      expect(asked).to.not.include(addressOf(other.coin.scriptPubkey))
+    })
+
     it('saves a send of a coin that a server lists again', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)
