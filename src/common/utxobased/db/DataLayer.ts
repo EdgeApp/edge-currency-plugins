@@ -1,8 +1,19 @@
 import * as bs from 'biggystring'
 import {
+  asArray,
+  asBoolean,
+  asJSON,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asValue
+} from 'cleaners'
+import {
   EdgeBatchWrite,
   EdgeGetTransactionsOptions,
   EdgeLog,
+  EdgeMemo,
   EdgeTableKeys,
   EdgeTableRows,
   EdgeTableSpec,
@@ -145,6 +156,31 @@ export type ChainTxFields = Pick<
 
 /** The chain's own asset, which `EdgeTokenId` spells `null`. */
 const CHAIN = null
+
+/** The fields of a stored transaction that this plugin reads back. */
+type StoredTxFields = Pick<
+  EdgeTx,
+  'blockHeight' | 'chainStatus' | 'date' | 'memos' | 'nativeAmounts' | 'txid'
+>
+
+const asEdgeMemo = asObject<EdgeMemo>({
+  type: asValue('text', 'number', 'hex'),
+  value: asString,
+  hidden: asOptional(asBoolean),
+  memoName: asOptional(asString)
+})
+
+/** A `tx_chain` document, where the key '' stands for the chain's own asset. */
+const asChainDocument = asJSON(
+  asObject({
+    txid: asString,
+    blockHeight: asNumber,
+    chainStatus: asOptional(asValue('confirmed', 'failed', 'dropped')),
+    date: asString,
+    memos: asArray(asEdgeMemo),
+    nativeAmounts: asObject(asString)
+  })
+)
 
 /**
  * What a caller knows about a transaction beyond its chain data. A field left
@@ -343,7 +379,10 @@ export async function makeDataLayer(
     return ourAmount
   }
 
-  const joinTransaction = (tx: EdgeTx, detail: TxDetail): TransactionData => ({
+  const joinTransaction = (
+    tx: StoredTxFields,
+    detail: TxDetail
+  ): TransactionData => ({
     txid: tx.txid,
     hex: detail.hex,
     blockHeight: tx.blockHeight,
@@ -371,7 +410,7 @@ export async function makeDataLayer(
    * the next report from the network writes the missing half.
    */
   const joinTransactions = async (
-    txs: EdgeTx[]
+    txs: StoredTxFields[]
   ): Promise<TransactionData[]> => {
     if (txs.length === 0) return []
     const [result] = await db.getRows([
@@ -393,11 +432,36 @@ export async function makeDataLayer(
     return out
   }
 
+  /**
+   * Reads one transaction as the chain reported it.
+   *
+   * The core's own queries put the user's metadata and date on top, and leave
+   * the transaction out when that metadata cannot be read. The engine writes
+   * back what it loads, so it needs the document without them.
+   */
+  const readChainTx = async (
+    txid: string
+  ): Promise<StoredTxFields | undefined> => {
+    const [row] = await db.runSql<{ doc: string }>`
+      SELECT json(doc) AS doc FROM ${db.tx_chain} WHERE txid = ${txid}`
+    if (row == null) return undefined
+    try {
+      const { nativeAmounts, ...rest } = asChainDocument(row.doc)
+      return {
+        ...rest,
+        nativeAmounts: new Map([[CHAIN, nativeAmounts[''] ?? '0']])
+      }
+    } catch (error: unknown) {
+      log.error(`DataLayer: cannot read stored transaction ${txid}:`, error)
+    }
+  }
+
   const fetchOneTransaction = async (
     txId: string
   ): Promise<TransactionData | undefined> => {
-    const txs = await db.getTxs({ txids: [txId] })
-    const [out] = await joinTransactions(txs)
+    const stored = await readChainTx(txId)
+    if (stored == null) return undefined
+    const [out] = await joinTransactions([stored])
     return out
   }
 
@@ -438,8 +502,8 @@ export async function makeDataLayer(
     tx: TransactionData,
     scriptPubkeys: string[]
   ): Promise<{ tx: TransactionData; isNew: boolean }> => {
-    const stored = await db.getTxs({ txids: [tx.txid] })
-    const [existing] = await joinTransactions(stored)
+    const stored = await readChainTx(tx.txid)
+    const [existing] = await joinTransactions(stored == null ? [] : [stored])
     const transaction = existing ?? tx
 
     for (const scriptPubkey of scriptPubkeys) {
@@ -470,8 +534,8 @@ export async function makeDataLayer(
     }
     transaction.blockHeight = tx.blockHeight
     // Kept even when the detail row is missing:
-    transaction.memos = stored[0]?.memos
-    return { tx: transaction, isNew: stored.length === 0 }
+    transaction.memos = stored?.memos
+    return { tx: transaction, isNew: stored == null }
   }
 
   /** Saves a transaction and the coins it creates. Runs under the lock. */
