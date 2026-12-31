@@ -20,6 +20,7 @@ import {
 } from 'edge-core-js'
 
 import { filterUndefined } from '../../../util/filterUndefined'
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { unixTime } from '../../../util/unixTime'
 import { calcReplacementFeeRate } from '../../fees/calcReplacementFeeRate'
 import { makeFees } from '../../fees/makeFees'
@@ -487,7 +488,9 @@ export async function makeUtxoEngine(
         )
         if (typeof paymentAck === 'undefined') {
           throw new Error(
-            `Error when sending to ${otherParams.paymentProtocolInfo.paymentUrl}`
+            `Error when sending to ${sanitizeServerUri(
+              otherParams.paymentProtocolInfo.paymentUrl
+            )}`
           )
         }
       }
