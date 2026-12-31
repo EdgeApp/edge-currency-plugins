@@ -151,6 +151,36 @@ describe('fees', function () {
       }
     })
 
+    it('should reuse a recent update when it starts again', async () => {
+      const vendorUri = 'https://vendor.test/fees'
+      const requests: string[] = []
+      const restarted = await makeFees({
+        pluginStore,
+        pluginInfo: {
+          ...fakeMakePluginInfo,
+          engineInfo: {
+            ...fakeMakePluginInfo.engineInfo,
+            feeUpdateInterval: 60000,
+            mempoolSpaceFeeInfoServer: vendorUri
+          }
+        },
+        io: {
+          ...fakeIo,
+          fetch: async uri => {
+            requests.push(String(uri))
+            throw new Error('offline')
+          }
+        },
+        log: fakeLog
+      })
+      await restarted.start()
+      restarted.stop()
+      await restarted.start()
+      restarted.stop()
+      expect(requests.length).equals(3)
+      expect(requests.filter(uri => uri === vendorUri).length).equals(1)
+    })
+
     it('should wait for a slow update to end before the next', async () => {
       const vendorUri = 'https://vendor.test/fees'
       let active = 0
