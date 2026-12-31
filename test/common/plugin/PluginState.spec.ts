@@ -322,6 +322,40 @@ describe('PluginState with a slow disk', function () {
     expect([stops, starts]).deep.equals([1, 1])
   })
 
+  it('leaves the engines alone when a repeat changes nothing in effect', async function () {
+    const pluginState = makePluginState({
+      ...settings,
+      pluginStore: makePluginStore(makeMemoryPluginStore(), testLog)
+    })
+    let stops = 0
+    pluginState.addEngine(
+      makeFakeEngine({
+        stop: async () => {
+          ++stops
+        }
+      })
+    )
+    const servers = customServers.blockbookServers
+    // On with no servers and off with a list kept both mean the usual ones:
+    const same = [
+      { blockbookServers: [], enableCustomServers: true },
+      { blockbookServers: servers, enableCustomServers: false },
+      { blockbookServers: [], enableCustomServers: false }
+    ]
+    for (const update of [...same, ...same]) {
+      await pluginState.updateServers(update)
+    }
+    expect(stops).equals(0)
+
+    await pluginState.updateServers(customServers)
+    expect(stops).equals(1)
+    for (const update of [...same, ...same]) {
+      await pluginState.updateServers(update)
+    }
+    expect(stops).equals(2)
+    expect(pluginState.getLocalServers(10)).not.includes('wss://custom.test')
+  })
+
   it('changes the servers again after a failed change', async function () {
     const pluginState = makePluginState({
       ...settings,
