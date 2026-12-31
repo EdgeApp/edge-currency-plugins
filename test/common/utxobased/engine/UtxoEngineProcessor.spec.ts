@@ -567,6 +567,81 @@ describe('pickNextTask with an answer from the server', function () {
     expect(timers.map(({ ms }) => ms)).to.deep.equal([10000])
   })
 
+  describe('keeps private data out of the log', function () {
+    /** Everything the processor logs, objects and errors included */
+    const recordLog = (common: CommonParams): string[] => {
+      const out: string[] = []
+      const record = (...args: unknown[]): void => {
+        for (const arg of args) {
+          out.push(arg instanceof Error ? String(arg) : JSON.stringify(arg))
+        }
+      }
+      common.log = Object.assign(record, {
+        breadcrumb: record,
+        crash: record,
+        error: record,
+        warn: record
+      })
+      common.reportFailure = makeFailureReporter(common.log)
+      return out
+    }
+
+    it('when a balance changes', async function () {
+      const { common } = makeCommon()
+      const lines = recordLog(common)
+      await answerAddress(common, [{ ...coin('a'), value: '31337' }])
+      await drain(common)
+      expect(lines.length).to.equal(1)
+      expect(lines[0]).to.include('balance')
+      expect(lines[0]).to.not.include('script')
+      expect(lines[0]).to.not.include('31337')
+    })
+
+    it('when an address is missing', async function () {
+      const { common } = makeCommon({ fetchAddress: async () => undefined })
+      const lines = recordLog(common)
+      holdTimers()
+      common.serverStates.serverCanGetAddress = () => false
+      common.serverStates.serverCanGetAddressHistory = () => true
+      common.taskCache.addressForTransactionsCache.address = {
+        processing: false,
+        path: { format: 'bip84', changeIndex: 0 },
+        page: 1,
+        blockHeight: 5
+      }
+      await pickNextTask(common, SERVER).next()
+      const text = lines.join(' ')
+      expect(text).to.include('could not find an address')
+      expect(text).to.not.include('pubkey')
+    })
+
+    it("when an input's address has no script", async function () {
+      const { common } = makeCommon({
+        saveTransaction: async () => {
+          throw new Error('stop here')
+        }
+      })
+      const lines = recordLog(common)
+      holdTimers()
+      common.taskCache.transactionUpdateCache.txid = { processing: false }
+      const task = pickNextTask(common, SERVER)
+      await task.next()
+      const response: unknown = {
+        txid: 'txid',
+        hex: '',
+        blockHeight: 5,
+        blockTime: 1,
+        fees: '0',
+        vin: [{ n: 0, txid: 'a', vout: 0, value: '1', addresses: ['bad1own'] }],
+        vout: []
+      }
+      await task.next(response as never)
+      const text = lines.join(' ')
+      expect(text).to.include('input 0')
+      expect(text).to.not.include('bad1own')
+    })
+  })
+
   it('waits for another save before it updates a transaction', async function () {
     let reads = 0
     const { common } = makeCommon({

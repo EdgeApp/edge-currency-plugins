@@ -1689,9 +1689,7 @@ export async function* processAddressForTransactions(
   try {
     const addressData = await common.dataLayer.fetchAddress(scriptPubkey)
     if (addressData == null) {
-      throw new Error(
-        `could not find address with script pubkey ${scriptPubkey}`
-      )
+      throw new Error('could not find an address of the wallet')
     }
 
     // The address was queued with the height of whichever server subscribed
@@ -1950,10 +1948,10 @@ const processTransactionResponse = (
         address: vin.addresses[0],
         coin: common.pluginInfo.coinInfo.name
       })
-    } catch (error) {
+    } catch (error: unknown) {
+      // The error names the address, so it stays out of the log too:
       common.log.warn(
-        `failed to get scriptPubkey from address ${vin.addresses[0]}: `,
-        error
+        `Processor: cannot get the script of input ${vin.n} of ${txResponse.txid}`
       )
     }
 
@@ -2137,11 +2135,8 @@ const processDataLayerUtxos = async (
 
   // Address balance and emit address balance change event
   if (newBalance !== oldBalance) {
-    common.log('address balance changed:', {
-      scriptPubkey,
-      oldBalance,
-      newBalance
-    })
+    // Without the address or the amounts, since users send their logs:
+    common.log('Processor: the balance of an address changed')
     common.emitter.emit(
       EngineEvent.ADDRESS_BALANCE_CHANGED,
       common.pluginInfo.currencyInfo.currencyCode,
