@@ -1393,6 +1393,54 @@ describe('overlapping sends', function () {
       ])
     })
 
+    it('restores a replaced send and what spends from it', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      const child = await makeSend(10000, [
+        { coin: await fetchCoin(changeOf(send).id) }
+      ])
+      const replacement = await makeReplacement(send)
+      await engine.saveTx(child)
+      const kept = await fetchCoin(changeOf(child).id)
+      await engine.saveTx(replacement)
+      expect(await storedHeight(child.txid)).to.equal(-1)
+
+      // The replaced send is mined after all, and the server finds its child
+      // only later:
+      state.coins.set(
+        walletTools.getAddress(receivePath(0)).address,
+        funds.slice(1)
+      )
+      state.coins.set(addressOf(kept.scriptPubkey), [{ coin: kept }])
+      state.txs.push(fromEdgeTransaction(send))
+      mineBlock(state)
+      await waitFor(
+        'the replaced send',
+        async () => (await storedHeight(send.txid)) === 800001
+      )
+      expect(await storedHeight(replacement.txid)).to.equal(-1)
+
+      const countAsked = async (height: number): Promise<number> => {
+        const before = server.requests.length
+        notify(state, 'subscribeNewBlock', { height, hash: '' })
+        await wakeEngine(state)
+        return server.requests
+          .slice(before)
+          .filter(({ params }) => params.txid === child.txid).length
+      }
+      expect(await countAsked(800002)).to.equal(1)
+      expect(await storedHeight(child.txid)).to.equal(-1)
+      // It asks no longer once the send is deep in the chain:
+      expect(await countAsked(800020)).to.equal(0)
+
+      state.txs.push(fromEdgeTransaction(child))
+      expect(await countAsked(800003)).to.equal(1)
+      expect(await storedHeight(child.txid)).to.equal(800001)
+      await expectWallet([...funds.slice(1).map(fundCoin), changeOf(child)])
+    })
+
     it('drops a send when a replacement from elsewhere confirms', async function () {
       const funds = makeCoins(3)
       const state = await syncWallet(funds)

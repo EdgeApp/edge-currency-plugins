@@ -134,6 +134,24 @@ export const findRivalTxs = (
   return txs.filter(tx => [...listSpentIds([tx])].some(id => spentIds.has(id)))
 }
 
+/**
+ * The dropped transactions that these others give a reason to ask about: those
+ * that could confirm in place of one, and those that spend from one, which were
+ * dropped with it if it was dropped itself before.
+ */
+export const findRevivableTxs = (
+  droppedTxs: TransactionData[],
+  openTxs: TransactionData[]
+): TransactionData[] => {
+  // As in most wallets, on every block:
+  if (droppedTxs.length === 0) return []
+  const { replacedTxs } = addDescendants(openTxs, droppedTxs)
+  return [
+    ...findRivalTxs(droppedTxs, openTxs),
+    ...replacedTxs.slice(openTxs.length)
+  ]
+}
+
 /** How far back to look for a block that beat a send to its coins */
 const RIVAL_BLOCKS = 100
 

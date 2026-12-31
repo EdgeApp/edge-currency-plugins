@@ -52,6 +52,7 @@ import { makeServerStates, ServerState, ServerStates } from './ServerStates'
 import {
   fetchConfirmedTxs,
   findConflictingTxs,
+  findRevivableTxs,
   findRivalTxs,
   getReplacedUtxos,
   listScriptPubkeys
@@ -427,7 +428,7 @@ export function makeUtxoEngineProcessor(
       // transactions have been confirmed:
       const startGeneration = generation
       try {
-        const { pendingTxs, rivalTxs } = await trackWork(
+        const { droppedTxs, pendingTxs } = await trackWork(
           (async () => {
             const pendingTxs = filterUndefined(
               await dataLayer.fetchTransactions({ blockHeight: 0 })
@@ -444,7 +445,10 @@ export function makeUtxoEngineProcessor(
                 : filterUndefined(
                     await dataLayer.fetchTransactions({ blockHeight: -1 })
                   )
-            return { pendingTxs, rivalTxs: findRivalTxs(droppedTxs, openTxs) }
+            return {
+              droppedTxs: findRevivableTxs(droppedTxs, openTxs),
+              pendingTxs
+            }
           })()
         )
         // A stop during the read leaves nothing to check:
@@ -452,7 +456,7 @@ export function makeUtxoEngineProcessor(
         for (const tx of pendingTxs) {
           taskCache.transactionUpdateCache[tx.txid] = { processing: false }
         }
-        for (const tx of rivalTxs) {
+        for (const tx of droppedTxs) {
           taskCache.transactionUpdateCache[tx.txid] = {
             isDropped: true,
             processing: false
@@ -1630,6 +1634,8 @@ async function* processCheckTransactionConfirmation(
       return out
     })
     await reportDroppedTxs(common, drops)
+    // Its own coins were marked as spent when it was dropped:
+    if (isDropped) await queryUtxos(common, listScriptPubkeys([tx]))
 
     const edgeTx = await toEdgeTransaction({
       dataLayer: common.dataLayer,
