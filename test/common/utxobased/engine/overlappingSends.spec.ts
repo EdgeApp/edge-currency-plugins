@@ -2143,6 +2143,28 @@ describe('overlapping sends', function () {
       await expectWallet([...left.map(fundCoin), changeOf(replacement)])
     })
 
+    it('writes no address, script or balance to the log', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      await engine.saveTx(send)
+      await confirmFirst(state, funds, send)
+      await wakeEngine(state)
+      const text = lines.map(line => line.text).join('\n')
+      expect(text).to.include('nextTask: getAccountUtxo')
+      expect(text).to.include('received new transaction')
+
+      const privateTexts = [String(COIN_VALUE), String(balance())]
+      for (const row of await txDatabase.findRows('address', {})) {
+        const { path, scriptPubkey } = row as AddressData
+        privateTexts.push(scriptPubkey)
+        if (path?.format === 'bip84') privateTexts.push(addressOf(scriptPubkey))
+      }
+      expect(privateTexts.filter(entry => text.includes(entry))).to.deep.equal(
+        []
+      )
+    })
+
     it('handles a conflict on a late page of a long history', async function () {
       const PAGES = 12
       const funds = makeCoins(2)

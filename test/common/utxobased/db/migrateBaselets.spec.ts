@@ -468,14 +468,24 @@ describe('migrateBaselets', function () {
     await writeBaselets(files, { addresses: 1, utxos: 1, txs: 0 })
     await files.setText(
       'tables/utxoById/zz.json',
-      JSON.stringify({ zz_0: { ...utxo(7), value: '1.5' } })
+      JSON.stringify({
+        zz_0: { ...utxo(7), value: '1234.5' },
+        zz_1: { ...utxo(8), value: 5678 }
+      })
     )
     const db = await freshDatabase()
     const { log, lines } = makeRecordingLog()
     await runImport({ txDatabase: db, legacyDisklet: files, log })
     const rows = (await db.findRows('utxo', {})) as Array<{ value: string }>
     expect(rows.map(row => row.value)).deep.equals(['1000'])
-    expect(lines[1].text).includes('Expected an integer amount')
+    // Users send their logs, so these do not say the amounts:
+    expect(lines[1].text).includes(
+      'zz_0: TypeError: Expected an integer amount'
+    )
+    expect(lines[1].text).includes(
+      'zz_1: TypeError: Expected a string at .value'
+    )
+    expect(lines[1].text).not.matches(/1234|5678/)
   })
 
   it('leaves the path with an address the database already holds', async function () {
@@ -501,12 +511,17 @@ describe('migrateBaselets', function () {
     const files = makeMemoryDisklet()
     await writeBaselets(files, { addresses: 2, utxos: 0, txs: 0 })
     const db = await freshDatabase()
-    // One holds a script the files have, and one a path they have:
+    // One holds a script the files have, one a path they have, and one a
+    // balance that is not text:
     const { lastQueriedBlockHeight: _height, ...damaged } = address(0) as any
     await db.putRows([
       {
         table: 'address',
-        rows: [damaged, { ...address(1), scriptPubkey: 'a914ff', used: 'yes' }]
+        rows: [
+          damaged,
+          { ...address(1), scriptPubkey: 'a914ff', used: 'yes' },
+          { ...address(2), balance: 5678 }
+        ]
       }
     ])
     const { log, lines } = makeRecordingLog()
@@ -519,8 +534,11 @@ describe('migrateBaselets', function () {
     ])
     expect(rows.get('a9140')?.lastQueriedBlockHeight).equals(100)
     expect(rows.get('a9141')?.path?.addressIndex).equals(1)
-    expect(lines[1].text).includes('stored address a9140')
-    expect(lines[1].text).includes('stored address a914ff')
+    expect(lines[1].text).includes(
+      'stored address: TypeError: Expected a string at .balance'
+    )
+    // Users send their logs, so no script or amount may be in there:
+    expect(lines[1].text).not.matches(/a914|5678/)
   })
 
   it('queries a stored address from the start when history is missing', async function () {
@@ -540,6 +558,30 @@ describe('migrateBaselets', function () {
     }>
     expect(rows.length).greaterThan(1)
     for (const row of rows) expect(row.lastQueriedBlockHeight).equals(0)
+  })
+
+  it('leaves the text of a damaged file out of the log', async function () {
+    const files = makeMemoryDisklet()
+    await writeBaselets(files, { addresses: 2, utxos: 0, txs: 0 })
+    // The error of a file cut short can quote it, and one of a wrong value can
+    // name the key that holds it:
+    const torn = 'a914bbccddee": {}}'
+    const index = 'tables/addressByScriptPubkey/zz.json'
+    await files.setText(index, torn)
+    const pathIndex = 'tables/scriptPubkeyByPath/bip49_0/9.json'
+    await files.setText(pathIndex, torn)
+    await files.setText(
+      'metadata.json',
+      JSON.stringify({ balance: '0', addressBalances: { a914ff: 5 } })
+    )
+    const db = await freshDatabase()
+    const { log, lines } = makeRecordingLog()
+    await runImport({ txDatabase: db, legacyDisklet: files, log })
+    const text = lines.map(line => line.text).join('\n')
+    for (const path of [index, pathIndex, 'metadata.json']) {
+      expect(text).includes(`${path}: `)
+    }
+    expect(text).not.includes('a914')
   })
 
   it('still writes the marker when a file will not parse, and logs it once', async function () {
@@ -894,7 +936,8 @@ describe('migrateBaselets', function () {
     expect(rows.size).equals(3)
     expect(rows.get('a9141')?.path?.addressIndex).equals(1)
     expect(rows.get('00ff')?.path).equals(undefined)
-    expect(lines[1].text).includes('addressByScriptPubkey 00ff')
+    expect(lines[1].text).matches(/addressByScriptPubkey: path .* is taken/)
+    expect(lines[1].text).not.includes('00ff')
   })
 
   it('imports an address stored without a path', async function () {

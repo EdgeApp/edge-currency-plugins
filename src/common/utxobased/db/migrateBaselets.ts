@@ -237,7 +237,8 @@ async function readStoredAddresses(
     } catch (error: unknown) {
       const { scriptPubkey } = asObject({ scriptPubkey: asString })(raw)
       damaged.push(scriptPubkey)
-      skipped.push(`stored address ${scriptPubkey}: ${String(error)}`)
+      // Without the value, a script or a balance, since users send their logs:
+      skipped.push(`stored address: ${describeDamage(error)}`)
     }
   }
   if (damaged.length > 0) {
@@ -275,6 +276,20 @@ const makeMarker = (filesDeleted: boolean): object => ({
   version: MARKER_VERSION,
   filesDeleted
 })
+
+/**
+ * Why a file is skipped. The error itself can quote the file or name its keys,
+ * which hold scripts, and users send their logs.
+ */
+const DAMAGED = 'the contents are damaged'
+
+/**
+ * What is wrong with a record and where, without the value itself. This relies
+ * on how `cleaners` words its errors, and keeps any other message whole. So a
+ * check written here must not quote an amount or a script.
+ */
+const describeDamage = (error: unknown): string =>
+  String(error).replace(/, got [^]*?( at [.[]\S*)?$/, '$1')
 
 /**
  * Reads and checks every file.
@@ -332,9 +347,9 @@ async function readBaselets(
         let bucket: { [key: string]: unknown }
         try {
           bucket = asJSON(asObject(asUnknown))(text)
-        } catch (error: unknown) {
+        } catch {
           complete = false
-          skip(path, error)
+          skip(path, DAMAGED)
           return
         }
         for (const key of Object.keys(bucket)) {
@@ -342,7 +357,11 @@ async function readBaselets(
             records.push(cleaner(bucket[key]))
           } catch (error: unknown) {
             complete = false
-            skip(`${path} ${key}`, error)
+            // A script is private, so its file has to do:
+            skip(
+              name.includes('ScriptPubkey') ? path : `${path} ${key}`,
+              describeDamage(error)
+            )
           }
         }
       })
@@ -363,8 +382,8 @@ async function readBaselets(
     if (text == null) return
     try {
       return asJSON(asLocalWalletMetadata)(text)
-    } catch (error: unknown) {
-      skip(METADATA_FILE, error)
+    } catch {
+      skip(METADATA_FILE, DAMAGED)
     }
   }
 
@@ -401,8 +420,8 @@ async function readBaselets(
           raise(prefix, start + 1)
           if (text == null) return
           raise(prefix, start + asJSON(asArray(asUnknown))(text).length)
-        } catch (error: unknown) {
-          skip(path, error)
+        } catch {
+          skip(path, DAMAGED)
         }
       })
     )
@@ -429,7 +448,7 @@ async function readBaselets(
 const asSignedIntegerString: Cleaner<string> = raw => {
   const text = asString(raw)
   if (!/^-?\d+$/.test(text)) {
-    throw new TypeError(`Expected an integer amount, got ${text}`)
+    throw new TypeError('Expected an integer amount')
   }
   return text
 }
@@ -503,7 +522,7 @@ function repairAddresses(
       for (const row of addresses) {
         if (row.scriptPubkey === loser) row.path = undefined
       }
-      skipped.push(`addressByScriptPubkey ${loser}: path ${key} is taken`)
+      skipped.push(`addressByScriptPubkey: path ${key} is taken`)
     }
   }
 

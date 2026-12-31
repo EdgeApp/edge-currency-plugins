@@ -396,11 +396,8 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
   engineEmitter.on(
     EngineEvent.NEW_ADDRESS_TRANSACTION,
     (uri: string, newTx: SubscribeAddressResponse) => {
-      log(
-        `${sanitizeServerUri(uri)} received received new transaction with id ${
-          newTx.tx.txid
-        } to address ${newTx.address}`
-      )
+      // Without the address, since users send their logs:
+      log(`${sanitizeServerUri(uri)} received new transaction ${newTx.tx.txid}`)
       const serverState = serverStatesCache[uri]
       if (serverState != null) {
         serverState.txids.add(newTx.tx.txid)
@@ -517,10 +514,8 @@ export function makeServerStates(config: ServerStateConfig): ServerStates {
           const task = result.value
 
           if (typeof task !== 'boolean') {
-            const taskMessage = `${task.method} params: ${JSON.stringify(
-              task.params
-            )}`
-            log(`${sanitizeServerUri(uri)} nextTask: ${taskMessage}`)
+            // Without the params, which hold the address:
+            log(`${sanitizeServerUri(uri)} nextTask: ${task.method}`)
           }
           try {
             const nextValue = yield task

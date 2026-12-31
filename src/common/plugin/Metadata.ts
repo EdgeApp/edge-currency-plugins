@@ -1,6 +1,7 @@
 import { add } from 'biggystring'
 import { EdgeLog, EdgeTableKeys, EdgeTxDatabase } from 'edge-core-js/types'
 
+import { nameDamagedField } from '../../util/damagedField'
 import { WALLET_META_KEY } from '../utxobased/db/DataLayer'
 import AwaitLock, { withLock } from '../utxobased/engine/await-lock'
 import { EngineEmitter, EngineEvent } from './EngineEmitter'
@@ -111,7 +112,7 @@ export const makeMetadata = async (
     try {
       return asLocalWalletMetadata(result.rows[0])
     } catch (error: unknown) {
-      log.error('Metadata: the stored row is damaged', error)
+      log.error(`Metadata: cannot read the wallet: ${nameDamagedField(error)}`)
       return await resetMetadata()
     }
   }

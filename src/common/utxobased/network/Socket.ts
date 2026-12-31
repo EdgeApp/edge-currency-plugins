@@ -400,9 +400,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
             continue
           }
 
-          throw new Error(
-            `Unknown message id from incoming ws message: ${message}`
-          )
+          // Without the message, which can hold addresses and amounts:
+          throw new Error('Unknown message id from incoming ws message')
         }
       }
     } catch (e) {

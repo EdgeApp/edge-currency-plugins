@@ -126,7 +126,7 @@ describe('Metadata storage', () => {
   it('starts over from zero when the stored row is damaged', async function () {
     const db = await openTables()
     await db.putRows([
-      { table: 'meta', rows: [{ id: WALLET_META_KEY, balance: 5 }] }
+      { table: 'meta', rows: [{ id: WALLET_META_KEY, balance: 5678 }] }
     ])
     const { log, lines } = makeRecordingLog()
     const { state } = await makeMetadata({
@@ -137,7 +137,10 @@ describe('Metadata storage', () => {
     expect(state.balance).equals('0')
     expect(lines.length).equals(1)
     expect(lines[0].level).equals('error')
-    expect(lines[0].text).includes('Metadata: the stored row is damaged')
+    expect(lines[0].text).includes(
+      'Metadata: cannot read the wallet: balance is damaged'
+    )
+    expect(lines[0].text).not.includes('5678')
 
     // The repaired row reads cleanly:
     const [stored] = await db.getRows([

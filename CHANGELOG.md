@@ -17,6 +17,7 @@
 - fixed: A send that confirms before it is saved keeps its block height, and a fee bump saved after that no longer marks it as dropped
 - fixed: When a transaction confirms, any unconfirmed one that spends the same coins is dropped, such as a fee bump that lost to its original
 - changed: The engine holds the keys of a sweep itself until the sweep is saved
+- security: Keep the wallet's addresses out of the log
 
 ## 3.18.1 (2026-12-26)
 

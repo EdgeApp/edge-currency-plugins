@@ -1032,14 +1032,10 @@ export async function makeUtxoEngine(
               // derivation path
               const address = await dataLayer.fetchAddress(scriptPubkey)
               if (address == null) {
-                throw new Error(
-                  `Address for scriptPubkey '${scriptPubkey}' not found`
-                )
+                throw new Error('Cannot find the address of an input')
               }
               if (address.path == null)
-                throw new Error(
-                  `Invalid scriptPubkey ${address.scriptPubkey}; Missing path`
-                )
+                throw new Error('The address of an input has no path')
 
               const privateKey = walletTools.getPrivateKey({
                 path: address.path,

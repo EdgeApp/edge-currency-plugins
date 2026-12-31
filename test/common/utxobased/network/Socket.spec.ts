@@ -70,6 +70,35 @@ describe('Socket', function () {
     expect(text).to.not.include('sesame')
   })
 
+  it('logs no contents of a message it did not ask for', async function () {
+    server.answer = request => {
+      request.id = 'unknown'
+      return { secret: 'their address' }
+    }
+    const { log, lines } = makeRecordingLog()
+    const socket = makeSocket(server.uri, {
+      emitter: new SocketEmitter(),
+      healthCheck: async () => undefined,
+      initOptions: {},
+      log,
+      taskGeneratorFn: async function* () {
+        yield { method: 'getInfo', params: {} }
+        return false
+      },
+      wakeUpMs: 20,
+      walletId: 'wallet'
+    })
+    const getText = (): string => lines.map(line => line.text).join('\n')
+    await socket.connect()
+    for (let i = 0; i < 200 && !getText().includes('Unknown message'); ++i) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    socket.disconnect()
+    server.answer = undefined
+    expect(getText()).to.include('Unknown message id')
+    expect(getText()).to.not.include('their address')
+  })
+
   it('logs no error when a server refuses a request', async function () {
     server.answer = () => new Error('Transaction not found')
     const { log, lines } = makeRecordingLog()

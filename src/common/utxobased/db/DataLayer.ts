@@ -22,6 +22,7 @@ import {
   EdgeTxPatch
 } from 'edge-core-js/types'
 
+import { nameDamagedField } from '../../../util/damagedField'
 import { unixTime } from '../../../util/unixTime'
 import { AddressPath, ChangePath, CurrencyFormat } from '../../plugin/types'
 import AwaitLock, { withLock } from '../engine/await-lock'
@@ -546,7 +547,10 @@ export async function makeDataLayer(
           nativeAmounts: new Map([[CHAIN, nativeAmounts[''] ?? '0']])
         })
       } catch (error: unknown) {
-        log.error(`DataLayer: cannot read stored transaction ${txid}:`, error)
+        log.error(
+          `DataLayer: cannot read stored transaction ${txid}: ` +
+            nameDamagedField(error)
+        )
       }
     }
     return out
