@@ -17,6 +17,7 @@ import { EngineEmitter } from '../../../../src/common/plugin/EngineEmitter'
 import { makeMetadata } from '../../../../src/common/plugin/Metadata'
 import { WALLET_META_KEY } from '../../../../src/common/utxobased/db/DataLayer'
 import {
+  BASELET_ATTEMPTS_KEY,
   BASELET_IMPORT_KEY,
   deleteBaselets,
   MAX_READ_ATTEMPTS,
@@ -414,6 +415,52 @@ describe('migrateBaselets', function () {
     expect(lines.map(line => line.level)).deep.equals(['error', 'error'])
     expect(lines[0].text).includes('EIO')
     expect(lines[1].text).includes('disk full')
+  })
+
+  it('counts from the start when the stored count is damaged', async function () {
+    const files = makeMemoryDisklet()
+    await writeBaselets(files, { addresses: 1, utxos: 1, txs: 1 })
+    const db = await freshDatabase()
+    await db.putRows([
+      { table: 'meta', rows: [{ id: BASELET_ATTEMPTS_KEY, count: 'two' }] }
+    ])
+    const { log, lines } = makeRecordingLog()
+    let caught: unknown
+    await runImport({
+      txDatabase: db,
+      legacyDisklet: {
+        ...files,
+        list: async () => await Promise.reject(new Error('EIO'))
+      },
+      log
+    }).catch((error: unknown) => {
+      caught = error
+    })
+    expect(String(caught)).equals('Error: EIO')
+    expect(lines[0].text).includes('attempt 1 of')
+    const [result] = await db.getRows([
+      { table: 'meta', keys: [BASELET_ATTEMPTS_KEY] }
+    ])
+    expect(result.rows[0]).deep.equals({ id: BASELET_ATTEMPTS_KEY, count: 1 })
+  })
+
+  it('deletes the files again when the marker is damaged', async function () {
+    const files = makeMemoryDisklet()
+    await writeBaselets(files, { addresses: 1, utxos: 1, txs: 1 })
+    const db = await freshDatabase()
+    await db.putRows([
+      { table: 'meta', rows: [{ id: BASELET_IMPORT_KEY, filesDeleted: 'no' }] }
+    ])
+    const { log } = makeRecordingLog()
+    await runImport({ txDatabase: db, legacyDisklet: files, log })
+
+    // The import has run, so the files bring nothing back:
+    expect(await files.list()).deep.equals({})
+    expect((await counts(db)).utxos).equals(0)
+    const [result] = await db.getRows([
+      { table: 'meta', keys: [BASELET_IMPORT_KEY] }
+    ])
+    expect(result.rows[0]).deep.includes({ filesDeleted: true })
   })
 
   it('leaves out a coin whose amount is not a whole number', async function () {

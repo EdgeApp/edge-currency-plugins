@@ -100,11 +100,15 @@ const asPathIndexConfig = asObject({
   partitions: asObject(asObject({ length: asNumber }))
 })
 
-const asImportMarker = asObject({
-  filesDeleted: asOptional(asBoolean, false)
-})
-
-const asImportAttempts = asObject({ count: asNumber })
+// A damaged row must not stop every start. A marker still says that the import
+// ran, so the files are deleted again, and a lost count starts over:
+const asImportMarker = asMaybe(
+  asObject({ filesDeleted: asOptional(asBoolean, false) }),
+  () => ({ filesDeleted: false })
+)
+const asImportAttempts = asMaybe(asObject({ count: asNumber }), () => ({
+  count: 0
+}))
 
 export interface MigrateBaseletsOptions {
   /** The wallet's database, with `dataLayerTables` already defined on it. */
@@ -157,8 +161,7 @@ export async function migrateBaselets(
     return
   }
 
-  const attempt =
-    attemptsRow == null ? 1 : asImportAttempts(attemptsRow).count + 1
+  const attempt = asImportAttempts(attemptsRow).count + 1
   let contents: BaseletContents
   try {
     contents = await readBaselets(legacyDisklet, attempt >= MAX_READ_ATTEMPTS)
