@@ -12,6 +12,11 @@ import {
 import { EdgeLog } from 'edge-core-js/types'
 import urlParse from 'url-parse'
 
+import {
+  sanitizeErrorUris,
+  sanitizeMessageUris,
+  sanitizeServerUri
+} from '../../../util/sanitizeServerUri'
 import { replaceKeyParams } from '../../../util/uriKeyParams'
 import { removeItem } from '../../plugin/utils'
 import { UtxoInitOptions } from '../engine/types'
@@ -127,7 +132,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
     queueSize = 50,
     walletId
   } = config
-  log('makeSocket connects to', uri)
+  const safeUri = sanitizeServerUri(uri)
+  log('makeSocket connects to', safeUri)
   const version = ''
   const socketQueueId = walletId + '==' + uri
   const subscriptions: Subscriptions<any> = {}
@@ -140,19 +146,26 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   const timeout: number = 1000 * (config.timeout ?? 30)
   const keepAliveMs = config.keepAliveMs ?? KEEP_ALIVE_MS
   const wakeUpMs = config.wakeUpMs ?? WAKE_UP_MS
-  let trackedError: unknown
+  let trackedError: Error | undefined
+  /** The URI with its "key params" filled in, as a server can quote it. */
+  let filledUri = uri
   let timer: NodeJS.Timeout
 
   const handleError = (e: unknown): void => {
-    if (trackedError == null) trackedError = e
+    const safeError = sanitizeErrorUris(e, filledUri)
+    if (trackedError == null) trackedError = safeError
     if (connected && socket != null && socket.readyState === ReadyState.OPEN)
       disconnect()
     else cancelConnect = true
-    log.error('handled error!', e)
+    log.error('handled error!', safeError)
   }
 
+  // A server's answer as text, for the log:
+  const showResponse = (response: WsResponseMessage): string =>
+    sanitizeMessageUris(JSON.stringify(response), filledUri)
+
   const disconnect = (): void => {
-    log.warn('disconnecting from socket', uri)
+    log.warn('disconnecting from socket', safeUri)
     clearTimeout(timer)
     connected = false
     if (socket != null) socket.disconnect()
@@ -160,13 +173,8 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onSocketClose = (code: number): void => {
-    const errObj =
-      trackedError == null
-        ? new Error('Socket closed without error')
-        : trackedError instanceof Error
-        ? trackedError
-        : new Error(String(trackedError))
-    log.warn(`onSocketClose with server ${uri}: ${code} ${errObj.message}`)
+    const errObj = trackedError ?? new Error('Socket closed without error')
+    log.warn(`onSocketClose with server ${safeUri}: ${code} ${errObj.message}`)
     clearTimeout(timer)
     connected = false
     socket = null
@@ -186,7 +194,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onSocketConnect = (): void => {
-    log(`onSocketConnect with server ${uri}`)
+    log(`onSocketConnect with server ${safeUri}`)
     if (cancelConnect) {
       if (socket != null) socket.disconnect()
       return
@@ -207,7 +215,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const wakeUp = (): void => {
-    log(`wakeUp socket with server ${uri}`)
+    log(`wakeUp socket with server ${safeUri}`)
     pushUpdate({
       id: socketQueueId,
       updateFunc: () => {
@@ -219,7 +227,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const doWakeUp = async (): Promise<void> => {
-    log(`doWakeUp socket with server ${uri}`)
+    log(`doWakeUp socket with server ${safeUri}`)
     lastWakeUp = Date.now()
     if (connected && version != null) {
       while (Object.keys(pendingRequests).length < queueSize) {
@@ -285,10 +293,12 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onTimer = (): void => {
-    log(`socket timer with server ${uri} expired, check if healthCheck needed`)
+    log(
+      `socket timer with server ${safeUri} expired, check if healthCheck needed`
+    )
     const now = Date.now() - TIMER_SLACK
     if (lastKeepAlive + keepAliveMs < now) {
-      log(`submitting healthCheck to server ${uri}`)
+      log(`submitting healthCheck to server ${safeUri}`)
       lastKeepAlive = now
       config
         .healthCheck()
@@ -312,7 +322,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const setupTimer = (): void => {
-    log(`setupTimer with server ${uri}`)
+    log(`setupTimer with server ${safeUri}`)
     let nextWakeUp = lastWakeUp + wakeUpMs
     for (const request of Object.values(pendingRequests)) {
       const to = request.startTime + timeout
@@ -345,14 +355,15 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
             }
             try {
               subscription.cb(subscription.cleaner(responseMessage.data))
-            } catch (error) {
+            } catch (error: unknown) {
+              const safeError = sanitizeErrorUris(error, filledUri)
               console.log({
-                uri,
-                error,
-                response: responseMessage,
+                uri: safeUri,
+                error: safeError,
+                response: showResponse(responseMessage),
                 subscription
               })
-              throw error
+              throw safeError
             }
             continue
           }
@@ -378,9 +389,18 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
                 request.generator,
                 request.generator.next(nextValue)
               )
-            } catch (error) {
-              console.log({ uri, error, response: responseMessage, request })
-              submitNextTask(request.generator, request.generator.throw(error))
+            } catch (error: unknown) {
+              const safeError = sanitizeErrorUris(error, filledUri)
+              console.log({
+                uri: safeUri,
+                error: safeError,
+                response: showResponse(responseMessage),
+                request
+              })
+              submitNextTask(
+                request.generator,
+                request.generator.throw(safeError)
+              )
             }
             continue
           }
@@ -415,7 +435,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
           },
           onMessage: onMessage,
           onError: err => {
-            trackedError = err
+            trackedError = sanitizeErrorUris(err, filledUri)
           },
           onClose: onSocketClose
         }
@@ -436,6 +456,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
 
         // Replace any "key params" in the URIs (e.g. `%{nowNodesApiKey}`)
         fullUri = replaceKeyParams(fullUri, config.initOptions)
+        filledUri = replaceKeyParams(uri, config.initOptions)
 
         if (uri.startsWith('electrumwss:')) {
           fullUri = uri.replace(/^electrumwss:/, 'wss:')

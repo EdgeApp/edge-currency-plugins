@@ -10,6 +10,10 @@ import {
 import { makeMemlet, Memlet } from 'memlet'
 
 import { removeUndefined } from '../../util/filterUndefined'
+import {
+  sanitizeErrorUris,
+  sanitizeServerUri
+} from '../../util/sanitizeServerUri'
 import { FEES_PATH, INFO_SERVER_URI } from '../constants'
 import { asFeeInfo, FeeInfo, PluginInfo } from '../plugin/types'
 import { calcMinerFeePerByte } from './calcMinerFeePerByte'
@@ -145,12 +149,14 @@ const fetchFees = async <T>(args: FetchFeesArgs<T>): Promise<T | null> => {
 
   try {
     const response = await io.fetch(uri)
-    if (!response.ok) throw new Error(`Error fetching fees from ${uri}`)
+    if (!response.ok) {
+      throw new Error(`Error fetching fees from ${sanitizeServerUri(uri)}`)
+    }
 
     const fees = await response.json()
     return cleaner(fees)
-  } catch (err) {
-    log(err.message)
+  } catch (error: unknown) {
+    log(sanitizeErrorUris(error, uri).message)
     return null
   }
 }

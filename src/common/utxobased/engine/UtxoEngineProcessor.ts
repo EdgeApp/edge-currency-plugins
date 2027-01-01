@@ -7,6 +7,7 @@ import {
   EdgeTransaction
 } from 'edge-core-js/types'
 
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import {
   AddressPath,
@@ -331,7 +332,7 @@ export function makeUtxoEngineProcessor(
     const requeued = reopenAddresses(
       Object.keys(taskCache.addressSubscribeCache)
     )
-    log(`${uri} dropped, re-queued ${requeued} addresses`)
+    log(`${sanitizeServerUri(uri)} dropped, re-queued ${requeued} addresses`)
   })
 
   emitter.on(
@@ -954,7 +955,11 @@ export async function* pickNextTask(
   if (!isElectrumUri(serverUri) && electrumHistoryAddresses.size > 0) {
     const reopened = common.reopenAddresses(electrumHistoryAddresses)
     electrumHistoryAddresses.clear()
-    common.log(`${serverUri} re-queued ${reopened} addresses Electrum answered`)
+    common.log(
+      `${sanitizeServerUri(
+        serverUri
+      )} re-queued ${reopened} addresses Electrum answered`
+    )
   }
 
   // subscribe all servers to new blocks
@@ -1383,8 +1388,9 @@ export async function* processAddressForTransactions(
         })
         if (verification.status === 'invalid') {
           common.log.warn(
-            `Ignoring unconfirmed transaction ${tx.txid} from ${serverUri}: ` +
-              verification.reason
+            `Ignoring unconfirmed transaction ${
+              tx.txid
+            } from ${sanitizeServerUri(serverUri)}: ` + verification.reason
           )
           continue
         }

@@ -1,6 +1,7 @@
 import { Cleaner } from 'cleaners'
 import { EdgeLog, EdgeTransaction } from 'edge-core-js/types'
 
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { EngineEmitter, EngineEvent } from '../../plugin/EngineEmitter'
 import { BLOCKBOOK_TXS_PER_PAGE } from '../engine/constants'
 import { UtxoInitOptions } from '../engine/types'
@@ -123,7 +124,8 @@ export function makeBlockbook(config: BlockbookConfig): Blockbook {
     socketEmitter,
     walletId
   } = config
-  log(`makeBlockbook with uri ${connectionUri}`)
+  const safeUri = sanitizeServerUri(connectionUri)
+  log(`makeBlockbook with uri ${safeUri}`)
 
   const instance: Blockbook = {
     isConnected: false,
@@ -137,7 +139,7 @@ export function makeBlockbook(config: BlockbookConfig): Blockbook {
     },
 
     async connect(): Promise<void> {
-      log(`connecting to blockbook socket with uri ${connectionUri}`)
+      log(`connecting to blockbook socket with uri ${safeUri}`)
       if (instance.isConnected) return
 
       await socket.connect()
@@ -146,7 +148,7 @@ export function makeBlockbook(config: BlockbookConfig): Blockbook {
 
     async disconnect(): Promise<void> {
       log(
-        `disconnecting from blockbook socket with uri ${connectionUri}, currently connected: ${instance.isConnected}`
+        `disconnecting from blockbook socket with uri ${safeUri}, currently connected: ${instance.isConnected}`
       )
       if (!instance.isConnected) return
 

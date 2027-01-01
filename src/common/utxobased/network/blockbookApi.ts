@@ -11,6 +11,8 @@ import {
   uncleaner
 } from 'cleaners'
 
+import { BLOCKBOOK_ERROR_PREFIX } from '../../../util/sanitizeServerUri'
+
 /**
  * Websocket Task
  */
@@ -143,7 +145,7 @@ export const asBlockbookResponse = <T>(asT: Cleaner<T>): Cleaner<T> => raw => {
   const errResponse = asMaybe(asBlockbookErrorResponse)(raw)
 
   if (errResponse != null)
-    throw new Error(`Blockbook Error: ${errResponse.error.message}`)
+    throw new Error(`${BLOCKBOOK_ERROR_PREFIX}${errResponse.error.message}`)
 
   return asT(raw)
 }
