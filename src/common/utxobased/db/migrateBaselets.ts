@@ -428,15 +428,23 @@ async function readBaselets(
     return counts
   }
 
-  const [metadata, utxoBase, addressBase, txBase] = await Promise.all([
+  const [
+    metadata,
+    addressCounts,
+    utxoBase,
+    addressBase,
+    txBase
+  ] = await Promise.all([
     readMetadata(),
+    // Always, since nothing else tells that a whole bucket is gone:
+    readAddressCounts(),
     readHashBase('utxoById', asStorableUtxo),
     readHashBase('addressByScriptPubkey', asAddressData),
     readHashBase('txById', asStorableTransaction)
   ])
   return {
     addresses: addressBase.records,
-    addressCounts: addressBase.complete ? new Map() : await readAddressCounts(),
+    addressCounts,
     metadata,
     skipped,
     skippedTxs: !txBase.complete,
@@ -481,7 +489,7 @@ const asStorableTransaction: Cleaner<TransactionData> = raw => {
  * One derivation path belongs to one script, so where two claim it the script
  * the wallet derives keeps it, and the other stays without a path.
  *
- * Where addresses were skipped, every index the wallet had is derived again.
+ * Where addresses are missing, every index the wallet had is derived again.
  * The engine only watches as far as the highest stored index, so a used
  * address past a gap would otherwise be lost, along with its coins.
  */

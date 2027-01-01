@@ -888,6 +888,22 @@ describe('migrateBaselets', function () {
     }
   })
 
+  it('derives the addresses of a bucket that is gone', async function () {
+    const files = makeMemoryDisklet()
+    await writeBaselets(files, { addresses: 2, utxos: 0, txs: 0 })
+    await files.setText(
+      'tables/scriptPubkeyByPath/config.json',
+      JSON.stringify({ partitions: { bip49_0: { length: 60 } } })
+    )
+    const db = await freshDatabase()
+    const { log } = makeRecordingLog()
+    await runImport({ txDatabase: db, legacyDisklet: files, log })
+    const rows = await addressRows(db)
+    expect(rows.size).equals(60)
+    expect(rows.get('a9141')?.lastQueriedBlockHeight).equals(100)
+    expect(rows.get('a91459')?.lastQueriedBlockHeight).equals(0)
+  })
+
   it('completes an address the files hold without its path', async function () {
     const files = makeMemoryDisklet()
     await files.setText(
