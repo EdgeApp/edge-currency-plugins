@@ -1,3 +1,4 @@
+import { Mutex } from 'async-mutex'
 import { add } from 'biggystring'
 import { asMaybe } from 'cleaners'
 import {
@@ -78,7 +79,13 @@ export interface UtxoEngineProcessor {
 
   loadWifs: (wifs: string[]) => Promise<void>
 
-  processUtxos: (utxos: UtxoData[]) => Promise<void>
+  /**
+   * Saves the coins that `getUtxos` returns, along with the balance of each
+   * address they are at. It calls `getUtxos` under the UTXO lock, so no other
+   * save, server answer or confirmation changes a coin until all are saved.
+   * `getUtxos` may only read storage: see `utxoLock`.
+   */
+  processUtxos: (getUtxos: () => Promise<UtxoData[]>) => Promise<void>
 }
 
 export interface UtxoEngineProcessorConfig extends EngineConfig {
@@ -120,12 +127,17 @@ export function makeUtxoEngineProcessor(
   // Track pending timeouts so they can be cleared on stop
   const pendingTimeouts: Set<NodeJS.Timeout> = new Set()
 
+  const utxoRetries = new Map<string, UtxoRetry>()
+
   // Clear all pending timeouts
   const clearPendingTimeouts = (): void => {
     for (const timeoutId of pendingTimeouts) {
       clearTimeout(timeoutId)
     }
     pendingTimeouts.clear()
+    // These go with their timers, since one that still says it is waiting would
+    // block every later retry for its address:
+    utxoRetries.clear()
   }
 
   // Addresses whose history an Electrum server answered. Electrum only
@@ -255,6 +267,7 @@ export function makeUtxoEngineProcessor(
   }
 
   const lock = new AwaitLock()
+  const utxoLock = new Mutex()
 
   const serverStates = makeServerStates({
     engineEmitter: emitter,
@@ -273,6 +286,7 @@ export function makeUtxoEngineProcessor(
     emitter,
     taskCache,
     pendingTimeouts,
+    utxoRetries,
     electrumHistoryAddresses,
     reopenAddresses,
     updateProgressRatio,
@@ -283,7 +297,8 @@ export function makeUtxoEngineProcessor(
     seenTxCheckpoint,
     serverStates,
     walletFormats,
-    lock
+    lock,
+    utxoLock
   }
 
   serverStates.setPickNextTaskCB(serverUri => {
@@ -598,38 +613,40 @@ export function makeUtxoEngineProcessor(
         }
       }
     },
-    async processUtxos(utxos: UtxoData[]) {
-      const utxoMap: Map<string, UtxoData[]> = new Map()
-      const utxoIds: Set<string> = new Set()
+    async processUtxos(getUtxos) {
+      await utxoLock.runExclusive(async () => {
+        const utxoMap: Map<string, UtxoData[]> = new Map()
+        const utxoIds: Set<string> = new Set()
 
-      // Map updated utxos
-      for (const utxo of utxos) {
-        const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
-        if (!utxoMap.has(utxo.scriptPubkey))
-          utxoMap.set(utxo.scriptPubkey, utxoSet)
-        // Add utxo to set for scriptPubkey
-        utxoSet.push(utxo)
-        // Add UTXO ID set
-        utxoIds.add(utxo.id)
-      }
+        // Map updated utxos
+        for (const utxo of await getUtxos()) {
+          const utxoSet = utxoMap.get(utxo.scriptPubkey) ?? []
+          if (!utxoMap.has(utxo.scriptPubkey))
+            utxoMap.set(utxo.scriptPubkey, utxoSet)
+          // Add utxo to set for scriptPubkey
+          utxoSet.push(utxo)
+          // Add UTXO ID set
+          utxoIds.add(utxo.id)
+        }
 
-      // Process UTXO sets for each scriptPubkey in map
-      for (const [scriptPubkey, utxos] of utxoMap.entries()) {
-        // Get saved utxo set
-        const savedUtxos = await dataLayer.fetchUtxos({ scriptPubkey })
-        // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
-        const filteredUtxos = savedUtxos.filter(
-          utxo => utxo != null && !utxoIds.has(utxo?.id)
-        ) as UtxoData[]
+        // Process UTXO sets for each scriptPubkey in map
+        for (const [scriptPubkey, utxos] of utxoMap.entries()) {
+          // Get saved utxo set
+          const savedUtxos = await dataLayer.fetchUtxos({ scriptPubkey })
+          // Filter UTXOs to de-duplicate (and undefined utxo as a type assert)
+          const filteredUtxos = savedUtxos.filter(
+            utxo => utxo != null && !utxoIds.has(utxo?.id)
+          ) as UtxoData[]
 
-        // Add updated utxos to utxo set
-        const combinedUtxos = [...filteredUtxos, ...utxos]
+          // Add updated utxos to utxo set
+          const combinedUtxos = [...filteredUtxos, ...utxos]
 
-        await processDataLayerUtxos(common, {
-          scriptPubkey,
-          utxos: combinedUtxos
-        })
-      }
+          await processDataLayerUtxos(common, {
+            scriptPubkey,
+            utxos: combinedUtxos
+          })
+        }
+      })
     }
   }
 }
@@ -732,6 +749,8 @@ interface CommonParams {
   emitter: EngineEmitter
   taskCache: TaskCache
   pendingTimeouts: Set<NodeJS.Timeout>
+  /** By scriptPubkey, until an answer about the address is saved. */
+  utxoRetries: Map<string, UtxoRetry>
   electrumHistoryAddresses: Set<string>
   reopenAddresses: (addresses: Iterable<string>) => number
   updateProgressRatio: (
@@ -745,7 +764,22 @@ interface CommonParams {
   seenTxCheckpoint: (value?: string) => string | undefined
   serverStates: ServerStates
   walletFormats: CurrencyFormat[]
+  /** Held while deriving addresses, so each one is only added once. */
   lock: AwaitLock
+  /**
+   * Held from reading stored coins until the changes based on them are saved.
+   * `lock` may be taken while holding this one, but never the reverse. Nothing
+   * that runs under it may wait for a server, or take it again, which would
+   * never return. Deriving the next addresses after a save runs under it too.
+   */
+  utxoLock: Mutex
+}
+
+/** An address whose last answer could not be saved. */
+interface UtxoRetry {
+  delay: number
+  /** Whether the timer that asks the server again is still running. */
+  waiting: boolean
 }
 
 interface TaskCache {
@@ -777,7 +811,6 @@ interface AddressSubscribeCache {
 }
 interface DataLayerUtxoCache {
   [key: string]: {
-    processing: boolean
     full: boolean
     utxos: UtxoData[]
     path: ChangePath
@@ -969,13 +1002,31 @@ export async function* pickNextTask(
       dataLayerUtxoCache
     )) {
       // Only process when all utxos for a specific address have been gathered
-      if (!cacheItem.processing && cacheItem.full) {
-        cacheItem.processing = true
-        await processDataLayerUtxos(common, {
-          scriptPubkey,
-          utxos: cacheItem.utxos
-        })
+      if (cacheItem.full) {
+        // Take this answer out before waiting for the lock, so a newer answer
+        // about the address is kept apart and applied after it:
         removeItem(dataLayerUtxoCache, scriptPubkey)
+        try {
+          // The lock keeps this from mixing with a save. The answer can still
+          // be older than a send saved since the server was asked, and it
+          // replaces the address's coins either way, until the next answer:
+          await common.utxoLock.runExclusive(async () => {
+            await processDataLayerUtxos(common, {
+              scriptPubkey,
+              utxos: cacheItem.utxos
+            })
+            // Under the lock, so this cannot end the retry of a newer answer:
+            common.utxoRetries.delete(scriptPubkey)
+          })
+        } catch (error: unknown) {
+          common.log.error(
+            `error while saving address UTXOs for ${scriptPubkey}:`,
+            error
+          )
+          // Ask the server again rather than put this answer back, since a newer
+          // one may have taken its place:
+          retryUtxoQuery(common, scriptPubkey, cacheItem.path)
+        }
         return true
       }
     }
@@ -1231,20 +1282,24 @@ async function* processCheckTransactionConfirmation(
     if (txResponse.blockHeight < 1) return false
     // Create new tx from raw tx
     const tx = processTransactionResponse(common, { txResponse })
-    // Remove any existing input utxos from the dataLayer
-    for (const input of tx.inputs) {
-      await common.dataLayer.removeUtxos([`${input.txId}_${input.outputIndex}`])
-    }
-    // Update output utxos's blockHeight any existing input utxos from the dataLayer
-    const utxoIds = tx.outputs.map(output => `${tx.txid}_${output.n}`)
-    const utxos = await common.dataLayer.fetchUtxos({
-      utxoIds
+    await common.utxoLock.runExclusive(async () => {
+      // Remove any existing input utxos from the dataLayer
+      for (const input of tx.inputs) {
+        await common.dataLayer.removeUtxos([
+          `${input.txId}_${input.outputIndex}`
+        ])
+      }
+      // Set the confirmed blockHeight on the stored output utxos
+      const utxoIds = tx.outputs.map(output => `${tx.txid}_${output.n}`)
+      const utxos = await common.dataLayer.fetchUtxos({
+        utxoIds
+      })
+      for (const utxo of utxos) {
+        if (utxo == null) continue
+        utxo.blockHeight = tx.blockHeight
+        await common.dataLayer.saveUtxo(utxo)
+      }
     })
-    for (const utxo of utxos) {
-      if (utxo == null) continue
-      utxo.blockHeight = tx.blockHeight
-      await common.dataLayer.saveUtxo(utxo)
-    }
     // Process and save new tx
     const processedTx = await common.dataLayer.saveTransaction({
       tx
@@ -1637,6 +1692,7 @@ async function* processAddressForUtxos(
 /**
  * Processes UtxoData from the DataLayerUtxoCache by saving/removing UTXOs
  * to/from the DataLayer and updating the address balance.
+ * The caller must hold the UTXO lock.
  */
 const processDataLayerUtxos = async (
   common: CommonParams,
@@ -1854,8 +1910,9 @@ async function* processBlockbookUtxo(
 
 /**
  * This adds a UtxoData object to the DataLayerUtxoCache. It will mark the cache
- * with processing and full flags which tell the pickNextTask routine when to
- * process the UtxoData into the data-later.
+ * with a full flag which tells the pickNextTask routine when to
+ * process the UtxoData into the data-later. Coins from two server answers about
+ * one address end up together if both arrive before either is processed.
  */
 const addToDataLayerUtxoCache = (
   dataLayerUtxoCache: DataLayerUtxoCache,
@@ -1866,13 +1923,54 @@ const addToDataLayerUtxoCache = (
 ): void => {
   const dataLayerUtxos = dataLayerUtxoCache[scriptPubkey] ?? {
     utxos: [],
-    processing: false,
     path,
     full: false
   }
   if (utxo != null) dataLayerUtxos.utxos.push(utxo)
   dataLayerUtxoCache[scriptPubkey] = dataLayerUtxos
   dataLayerUtxos.full = dataLayerUtxos.utxos.length >= requiredCount
+}
+
+const MIN_UTXO_RETRY_MS = 10000
+const MAX_UTXO_RETRY_MS = 600000
+
+/**
+ * Asks about an address again after its answer could not be saved. Each failure
+ * in a row doubles the delay, since a damaged coin fails every time. However
+ * many of its answers fail, only one timer per address can still ask, since a
+ * saved answer leaves the timer before it to run out without effect.
+ */
+const retryUtxoQuery = (
+  common: CommonParams,
+  scriptPubkey: string,
+  path: ChangePath
+): void => {
+  const last = common.utxoRetries.get(scriptPubkey)
+  if (last?.waiting === true) return
+
+  const delay =
+    last == null
+      ? MIN_UTXO_RETRY_MS
+      : Math.min(2 * last.delay, MAX_UTXO_RETRY_MS)
+  const retry: UtxoRetry = { delay, waiting: true }
+  common.utxoRetries.set(scriptPubkey, retry)
+  addPendingTimeout(
+    common,
+    () => {
+      // An answer saved in the meantime ends the retry:
+      if (common.utxoRetries.get(scriptPubkey) !== retry) return
+      retry.waiting = false
+      const { address } = common.walletTools.scriptPubkeyToAddress({
+        changePath: path,
+        scriptPubkey
+      })
+      common.taskCache.addressForUtxosCache[address] = {
+        processing: false,
+        path
+      }
+    },
+    delay
+  )
 }
 
 /**

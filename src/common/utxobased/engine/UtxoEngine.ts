@@ -859,11 +859,11 @@ export async function makeUtxoEngine(
         scriptPubkeys: edgeTx.otherParams?.ourScriptPubkeys
       })
 
-      /*
-      Get the wallet's UTXOs from the new transaction and save them to the processsor.
-      */
-      const ownUtxos = await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
-      await engineProcessor.processUtxos(ownUtxos)
+      // The processor reads the transaction's UTXOs under its UTXO lock, so an
+      // overlapping save cannot change them before they are written back:
+      await engineProcessor.processUtxos(
+        async () => await getOwnUtxosFromTx(engineInfo, dataLayer, tx)
+      )
     },
 
     async signMessage(
