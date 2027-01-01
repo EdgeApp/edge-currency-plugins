@@ -25,6 +25,7 @@
   "scripts": {
     "clean": "rimraf android/src/main/assets/edge-currency-plugins dist lib",
     "coverage": "nyc mocha && nyc report --reporter=cobertura --reporter=html",
+    "coverage:rows": "nyc --check-coverage --lines 90 --include 'src/common/utxobased/db/migrateBaselets.ts' --include 'src/common/plugin/pluginStore.ts' mocha --exit",
     "fix": "eslint . --fix",
     "lib": "sucrase -q -t typescript,imports -d ./lib ./src",
     "lint": "eslint .",
@@ -43,8 +44,6 @@
   "dependencies": {
     "@bitcoinerlab/secp256k1": "^1.2.0",
     "altcoin-js": "^1.0.0",
-    "async-mutex": "^0.2.6",
-    "baselet": "^0.3.0",
     "biggystring": "^4.2.3",
     "bip32": "^2.0.5",
     "bip32grs": "^2.0.5",
@@ -59,7 +58,6 @@
     "disklet": "^0.4.5",
     "ecpair": "npm:@edge.app/ecpair@2.1.0-edge.1",
     "edge-sync-client": "^0.2.7",
-    "memlet": "^0.1.7",
     "uri-js": "^4.4.0",
     "url-parse": "^1.5.2",
     "wif-smart": "^2.0.0",
@@ -92,7 +90,7 @@
     "chai": "^4.2.0",
     "chai-as-promised": "^7.1.1",
     "crypto-browserify": "^3.12.1",
-    "edge-core-js": "^2.24.0",
+    "edge-core-js": "^2.57.0",
     "esbuild-loader": "^4.3.0",
     "eslint": "^7.14.0",
     "eslint-config-standard-kit": "0.15.1",

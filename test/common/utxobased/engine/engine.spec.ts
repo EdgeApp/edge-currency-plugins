@@ -13,7 +13,8 @@ import {
   EdgeFetchFunction,
   EdgeSpendInfo,
   JsonObject,
-  makeFakeIo
+  makeFakeIo,
+  makeMemoryTxDatabase
 } from 'edge-core-js'
 import EventEmitter from 'events'
 import fetch from 'node-fetch'
@@ -24,7 +25,11 @@ import { transactionSizeFromHex } from '../../../../src/common/utxobased/keymana
 import edgeCorePlugins from '../../../../src/index'
 import { objectKeys } from '../../../util/objectKeys'
 import { noOp, testLog } from '../../../util/testLog'
-import { makeFakeNativeIo } from '../../../utils'
+import {
+  makeFakeNativeIo,
+  makeMemoryPluginStore,
+  makeReadOnlyDisklet
+} from '../../../utils'
 import { fixtures } from './engine.fixtures/index'
 
 const fetchHack: EdgeFetchFunction = fetch as any
@@ -43,6 +48,9 @@ describe('engine.spec', function () {
 
     let engine: EdgeCurrencyEngine
     let keys: JsonObject = {}
+
+    /** A real wallet id is base64, and the table prefix is derived from it. */
+    const WALLET_ID = Buffer.alloc(32, 0x11).toString('base64')
 
     const fakeIo = makeFakeIo()
     const fixtureDisklet = makeNodeDisklet(tests.dummyDataPath)
@@ -63,6 +71,7 @@ describe('engine.spec', function () {
       log: testLog,
       infoPayload: {},
       nativeIo,
+      pluginDatabase: makeMemoryPluginStore(),
       pluginDisklet: fakeIoDisklet
     }
     const factory = edgeCorePlugins[tests.pluginId]
@@ -90,6 +99,8 @@ describe('engine.spec', function () {
       },
       onNewTokens() {},
       onSeenTxCheckpoint() {},
+      onSubscribeAddresses() {},
+      onSyncStatusChanged() {},
       onStakingStatusChanged() {},
       onTokenBalanceChanged() {},
       onTransactions(transactionEvents) {
@@ -109,12 +120,25 @@ describe('engine.spec', function () {
     const engineOpts: EdgeCurrencyEngineOptions = {
       callbacks,
       log: testLog,
-      walletLocalDisklet,
-      walletLocalEncryptedDisklet: walletLocalDisklet,
+      // Read-only, as the core hands it out: the whole engine runs without
+      // writing a file.
+      legacyDisklet: makeReadOnlyDisklet(walletLocalDisklet),
+      walletLocalEncryptedDisklet: makeMemoryDisklet(),
       customTokens: {},
       enabledTokenIds: [],
-      userSettings: tests.ChangeSettings
+      userSettings: tests.ChangeSettings,
+      walletSettings: {}
     }
+
+    // The engine stores everything here now, so a test without one is
+    // testing nothing. Filled in before the engine is made, since building
+    // one is asynchronous.
+    before('Transaction database', async function () {
+      engineOpts.txDatabase = await makeMemoryTxDatabase({
+        walletId: WALLET_ID,
+        pluginId: tests.pluginId
+      })
+    })
 
     describe(`Engine Creation Errors for Wallet type ${WALLET_TYPE}`, function () {
       before('Plugin', async function () {
@@ -178,21 +202,29 @@ describe('engine.spec', function () {
       })
     })
     describe(`Start Engine for Wallet type ${WALLET_TYPE}`, function () {
-      before('Create local cache', async function () {
-        const migrate = async (dir: string): Promise<void> => {
-          const files = await fixtureDisklet.list(dir)
-          await Promise.all(
-            Object.entries(files).map(async ([path, type]) => {
-              if (type === 'folder') await migrate(path)
-              if (type === 'file')
-                await fixtureDisklet
-                  .getText(path)
-                  .then(async data => await fakeIoDisklet.setText(path, data))
-            })
-          )
+      /*
+       * The recorded cache is a directory of baselet files, as a wallet from
+       * before the database left it. The engine imports it on creation, which
+       * makes this suite a check of the import against real recorded data.
+       * Copied into memory first, so a test can never touch the fixture.
+       */
+      before('Legacy baselet files', async function () {
+        const files = makeMemoryDisklet()
+        const copy = async (path: string): Promise<void> => {
+          const listing = await fixtureDisklet.list(path)
+          for (const [child, type] of Object.entries(listing)) {
+            if (type === 'folder') await copy(child)
+            else await files.setText(child, await fixtureDisklet.getText(child))
+          }
         }
-
-        await migrate('tables')
+        await copy('tables')
+        engineOpts.legacyDisklet = makeReadOnlyDisklet(files)
+        // A database the creation-error cases above have not marked as
+        // imported already:
+        engineOpts.txDatabase = await makeMemoryTxDatabase({
+          walletId: WALLET_ID,
+          pluginId: tests.pluginId
+        })
       })
 
       it('Make Engine', async function () {

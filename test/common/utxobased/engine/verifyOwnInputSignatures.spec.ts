@@ -1,7 +1,6 @@
 import secp256k1 from '@bitcoinerlab/secp256k1'
 import { payments, script as bitcoinScript, Transaction } from 'altcoin-js'
 import { expect } from 'chai'
-import { makeMemoryDisklet } from 'disklet'
 import { ECPairFactory } from 'ecpair'
 import { EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
@@ -40,11 +39,13 @@ import {
   xprivToPrivateKey,
   xprivToXPub
 } from '../../../../src/common/utxobased/keymanager/keymanager'
+import { RECIPIENT_ADDRESS } from '../../../util/addresses'
+import { testLog } from '../../../util/testLog'
+import { makeWalletTables } from '../../../utils'
 
 const ECPair = ECPairFactory(secp256k1)
 
 // An address nobody here controls; the recipient in the spends below.
-const RECIPIENT_ADDRESS = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu'
 const RECIPIENT_SCRIPT = addressToScriptPubkey({
   address: RECIPIENT_ADDRESS,
   coin: 'bitcoin'
@@ -80,7 +81,13 @@ const makeFixtures = async (): Promise<Fixtures> => {
     pluginInfo: bitcoin,
     publicKey: { publicKeys }
   })
-  const dataLayer = await makeDataLayer({ disklet: makeMemoryDisklet() })
+  const walletId = Buffer.alloc(32, 0x55).toString('base64')
+  const dataLayer = await makeDataLayer({
+    txDatabase: await makeWalletTables({ walletId, pluginId: 'bitcoin' }),
+    log: testLog,
+    walletId,
+    pluginId: 'bitcoin'
+  })
   // The wallet knows its first receive address of each format:
   for (const format of Object.keys(formats) as Array<keyof typeof formats>) {
     const path: AddressPath = { format, changeIndex: 0, addressIndex: 0 }
@@ -163,7 +170,7 @@ const makeOwnSpend = async (
   const { dataLayer, walletTools, xprivs } = fixtures
   const utxo = ownUtxo(walletTools, format, '100000')
   // The wallet holds the UTXO it is about to spend:
-  await dataLayer.saveUtxo(utxo)
+  await dataLayer.updateUtxos({ remove: [], save: [utxo] })
   const { psbtBase64 } = makeTx({
     forceUseUtxo: [utxo],
     utxos: [],
@@ -281,7 +288,10 @@ describe('verifyOwnInputSignatures', function () {
     // the outpoint, still says what the input is worth:
     tx.inputs[0].amount = '900000'
     const utxo = ownUtxo(walletTools, 'bip44', '100000')
-    await dataLayer.saveUtxo({ ...utxo, value: '900000' })
+    await dataLayer.updateUtxos({
+      remove: [],
+      save: [{ ...utxo, value: '900000' }]
+    })
     const result = await verifyOwnInputSignatures({
       ...fixtures,
       pluginInfo: bitcoin,
@@ -366,7 +376,10 @@ describe('verifyOwnInputSignatures', function () {
     // The record attributes the input to another address, and the wallet
     // holds no such UTXO:
     tx.inputs[0].scriptPubkey = RECIPIENT_SCRIPT
-    await fixtures.dataLayer.removeUtxos([`${tx.inputs[0].txId}_0`])
+    await fixtures.dataLayer.updateUtxos({
+      remove: [`${tx.inputs[0].txId}_0`],
+      save: []
+    })
     const result = await verifyOwnInputSignatures({
       ...fixtures,
       pluginInfo: bitcoin,
@@ -379,7 +392,10 @@ describe('verifyOwnInputSignatures', function () {
     const fixtures = await makeFixtures()
     const { dataLayer, walletTools } = fixtures
     // The wallet holds the UTXO the transaction spends:
-    await dataLayer.saveUtxo(ownUtxo(walletTools, 'bip84', '100000'))
+    await dataLayer.updateUtxos({
+      remove: [],
+      save: [ownUtxo(walletTools, 'bip84', '100000')]
+    })
     const tx = makeThirdPartySpend(fixtures, 'nobody')
     tx.inputs[0].scriptPubkey = RECIPIENT_SCRIPT
     const result = await verifyOwnInputSignatures({
@@ -472,7 +488,10 @@ describe('verifyOwnInputSignatures', function () {
       const tx = await makeOwnSpend(fixtures, 'bip84')
       // The UTXO record is gone, and the stored amount is the 0 that stands
       // in for a value the report left out:
-      await fixtures.dataLayer.removeUtxos([`${tx.inputs[0].txId}_0`])
+      await fixtures.dataLayer.updateUtxos({
+        remove: [`${tx.inputs[0].txId}_0`],
+        save: []
+      })
       tx.inputs[0].amount = '0'
       return tx
     }
@@ -658,7 +677,7 @@ describe('verifyOwnInputSignatures', function () {
     ): Promise<TransactionData> => {
       const { dataLayer, walletTools, xprivs } = fixtures
       for (const utxo of [...args.utxos, ...args.forceUseUtxo]) {
-        await dataLayer.saveUtxo(utxo)
+        await dataLayer.updateUtxos({ remove: [], save: [utxo] })
       }
       const made = makeTx({
         memos: [],

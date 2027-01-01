@@ -1,17 +1,15 @@
 import { EdgeCorePluginOptions, EdgeCurrencyPlugin } from 'edge-core-js/types'
 
-import {
-  EdgeCurrencyPluginIoOptions,
-  EdgeCurrencyPluginNativeIo
-} from './src/react-native'
+export interface EdgeCurrencyPluginIoOptions {
+  /** @deprecated This has no effect. */
+  readonly memletConfig?: { maxMemoryUsage?: number }
+}
 
 /**
  * Add this to your `nativeIo` object on React Native,
  * as `{ 'edge-currency-plugins': makePluginIo() }`
  */
-export function makePluginIo(
-  options?: EdgeCurrencyPluginIoOptions
-): EdgeCurrencyPluginNativeIo
+export function makePluginIo(options?: EdgeCurrencyPluginIoOptions): object
 
 /**
  * Debugging-URI to use on React Native,

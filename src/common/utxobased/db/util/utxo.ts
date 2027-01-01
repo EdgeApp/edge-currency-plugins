@@ -5,6 +5,7 @@ import {
 } from '../../keymanager/keymanager'
 import { DataLayer } from '../DataLayer'
 import { TransactionData, UtxoData } from '../types'
+import { makeUtxoId } from './utxoId'
 
 export const utxoFromTransactionDataInput = async (
   dataLayer: DataLayer,
@@ -14,8 +15,7 @@ export const utxoFromTransactionDataInput = async (
   const input = transactionData.inputs[inputIndex]
   const address = await dataLayer.fetchAddress(input.scriptPubkey)
 
-  if (address == null)
-    throw new Error(`Cannot find address for ${input.scriptPubkey}`)
+  if (address == null) throw new Error('Cannot find the address of an input')
   if (address.path == null)
     throw new Error(`Address has no derivation path information`)
 
@@ -53,7 +53,7 @@ export const utxoFromTransactionDataInput = async (
   const { script, scriptType } = await getScripts()
 
   return {
-    id: `${input.txId}_${input.outputIndex}`,
+    id: makeUtxoId(input.txId, input.outputIndex),
     txid: input.txId,
     vout: input.outputIndex,
     value: input.amount,

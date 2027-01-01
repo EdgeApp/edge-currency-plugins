@@ -1,41 +1,55 @@
 import { add } from 'biggystring'
-import { Disklet } from 'disklet'
-import { EdgeLog } from 'edge-core-js/types'
-import { makeMemlet } from 'memlet'
+import { EdgeLog, EdgeTableKeys, EdgeTxDatabase } from 'edge-core-js/types'
 
-import AwaitLock from '../utxobased/engine/await-lock'
+import { nameDamagedField } from '../../util/damagedField'
+import { WALLET_META_KEY } from '../utxobased/db/DataLayer'
+import AwaitLock, { withLock } from '../utxobased/engine/await-lock'
 import { EngineEmitter, EngineEvent } from './EngineEmitter'
 import { asLocalWalletMetadata, LocalWalletMetadata } from './types'
 import { removeItem } from './utils'
 
-const metadataPath = `metadata.json`
-
 interface MetadataConfig {
-  disklet: Disklet
+  /**
+   * The wallet's own storage, with `dataLayerTables` already defined on it.
+   * The metadata is one row, rewritten whole on every change.
+   */
+  txDatabase: EdgeTxDatabase
   emitter: EngineEmitter
   log: EdgeLog
 }
 
 export interface Metadata {
   state: LocalWalletMetadata
-  clear: () => Promise<void>
+
+  /**
+   * Sets the balance back to zero. The rows it added up are removed in the
+   * same write, so a failure leaves both or neither.
+   */
+  clear: (removeRows: EdgeTableKeys[]) => Promise<void>
 }
 
 export const makeMetadata = async (
   config: MetadataConfig
 ): Promise<Metadata> => {
-  const { disklet, emitter, log } = config
-  const memlet = makeMemlet(disklet)
+  const { txDatabase: db, emitter, log } = config
+
+  // Every change to the cache is followed by a write of the whole row, so two
+  // changes at once could store the older one last:
   const lock = new AwaitLock()
 
   const instance: Metadata = {
     get state() {
       return cache
     },
-    clear: async () => {
-      await memlet.delete(metadataPath)
-      const cleanCache = await resetMetadata()
-      Object.assign(cache, cleanCache)
+    clear: async removeRows => {
+      await withLock(lock, async () => {
+        const data = makeEmptyMetadata()
+        await db.batchWrite({
+          removeRows,
+          putRows: [{ table: 'meta', rows: [{ ...data, id: WALLET_META_KEY }] }]
+        })
+        Object.assign(cache, data)
+      })
     }
   }
 
@@ -59,8 +73,7 @@ export const makeMetadata = async (
       currencyCode: string,
       addressBalanceChanges: Array<{ scriptPubkey: string; balance: string }>
     ) => {
-      await lock.acquireAsync()
-      try {
+      await withLock(lock, async () => {
         addressBalanceChanges.forEach(({ scriptPubkey, balance }) => {
           if (balance === '0') {
             removeItem(cache.addressBalances, scriptPubkey)
@@ -70,46 +83,56 @@ export const makeMetadata = async (
         })
 
         await updateWalletBalance(currencyCode)
-      } catch (err) {
-        log.error(err)
-      } finally {
-        lock.release()
-      }
+      }).catch((error: unknown) => {
+        log.error('Metadata: cannot save the balance', error)
+      })
     }
   )
 
   emitter.on(
     EngineEvent.BLOCK_HEIGHT_CHANGED,
     async (_uri: string, height: number) => {
-      if (height > cache.lastSeenBlockHeight) {
+      await withLock(lock, async () => {
+        if (height <= cache.lastSeenBlockHeight) return
         cache.lastSeenBlockHeight = height
         await setMetadata(cache)
-      }
+      }).catch((error: unknown) => {
+        log.error('Metadata: cannot save the block height', error)
+      })
     }
   )
 
   const fetchMetadata = async (): Promise<LocalWalletMetadata> => {
+    // A failed read rejects, and the next start tries again. Only a row that
+    // is absent or damaged starts over from zero:
+    const [result] = await db.getRows([
+      { table: 'meta', keys: [WALLET_META_KEY] }
+    ])
+    if (result.rows[0] == null) return await resetMetadata()
     try {
-      const metadata = await memlet.getJson(metadataPath)
-      return asLocalWalletMetadata(metadata)
-    } catch (err) {
-      log.error(err)
+      return asLocalWalletMetadata(result.rows[0])
+    } catch (error: unknown) {
+      log.error(`Metadata: cannot read the wallet: ${nameDamagedField(error)}`)
       return await resetMetadata()
     }
   }
 
+  const makeEmptyMetadata = (): LocalWalletMetadata => ({
+    balance: '0',
+    addressBalances: {},
+    lastSeenBlockHeight: 0
+  })
+
   const resetMetadata = async (): Promise<LocalWalletMetadata> => {
-    const data: LocalWalletMetadata = {
-      balance: '0',
-      addressBalances: {},
-      lastSeenBlockHeight: 0
-    }
-    await memlet.setJson(metadataPath, data)
+    const data = makeEmptyMetadata()
+    await setMetadata(data)
     return data
   }
 
   const setMetadata = async (data: LocalWalletMetadata): Promise<void> => {
-    await memlet.setJson(metadataPath, data)
+    await db.putRows([
+      { table: 'meta', rows: [{ ...data, id: WALLET_META_KEY }] }
+    ])
   }
 
   const cache = await fetchMetadata()

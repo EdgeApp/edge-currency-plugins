@@ -1,12 +1,11 @@
-import { Disklet } from 'disklet'
 import { EdgeIo, EdgeLog } from 'edge-core-js/types'
-import { makeMemlet } from 'memlet'
 
+import { sanitizeServerUri } from '../../util/sanitizeServerUri'
 import { ServerHealth } from '../utxobased/engine/ServerStates'
 import { UtxoUserSettings } from '../utxobased/engine/types'
 import { UtxoEngineProcessor } from '../utxobased/engine/UtxoEngineProcessor'
+import { PluginStore } from './pluginStore'
 import {
-  asServerCache,
   ServerCache,
   ServerInfo,
   ServerList,
@@ -52,10 +51,6 @@ export function makeShareServerProbe(): ShareServerProbe {
   }
 }
 
-// The filename for ServerInfoCache data (see ServerScores.ts)
-// Perhaps this should be in ServerScores.ts file, but that'll take some refactoring
-const SERVER_CACHE_FILE = 'serverCache.json'
-
 /** A JSON object (as opposed to an array or primitive). */
 interface JsonObject {
   [name: string]: unknown
@@ -71,8 +66,8 @@ export interface PluginStateSettings {
   infoPayload: InfoPayload | undefined
   io: EdgeIo
   log: EdgeLog
-  pluginDisklet: Disklet
   pluginId: string
+  pluginStore: PluginStore
 }
 
 export interface PluginState {
@@ -109,20 +104,7 @@ export interface PluginState {
 }
 
 export function makePluginState(settings: PluginStateSettings): PluginState {
-  const { defaultSettings, log, pluginDisklet, pluginId } = settings
-
-  const sanitizeServerUri = (uri: string): string => {
-    // `dumpData()` is often copied into support logs.
-    // Strip anything that might accidentally contain credentials/tokens.
-    // Keep scheme/host/path, but drop username/password + query/hash.
-    // Avoid using the global `URL` class since it is not guaranteed to exist
-    // in all runtime environments.
-    const noQueryHash = uri.split(/[?#]/)[0]
-    return noQueryHash.replace(
-      /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@/]*@)(.*)$/,
-      '$1$3'
-    )
-  }
+  const { defaultSettings, log, pluginId, pluginStore } = settings
 
   const sanitizeServerList = (serverList: ServerList): JsonObject => {
     const out: JsonObject = {}
@@ -149,7 +131,6 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
   }
 
   let engines: UtxoEngineProcessor[] = []
-  const memlet = makeMemlet(pluginDisklet)
 
   // Server URI -> time (ms since epoch) at which the quarantine expires
   const quarantineExpiry = new Map<string, number>()
@@ -171,6 +152,8 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     internalServers: {}
   }
   let serverCacheDirty = false
+  // The read of the stored cache, which `load` does not make its caller await:
+  let loading: Promise<void> = Promise.resolve()
 
   const getSelectedServerList = (): ServerList => {
     const serverCacheIndex = serverCache.enableCustomServers
@@ -180,14 +163,16 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
   }
 
   const saveServerCache = async (): Promise<void> => {
-    serverScores.printServers(getSelectedServerList())
-    if (serverCacheDirty) {
-      await memlet.setJson(SERVER_CACHE_FILE, serverCache).catch(e => {
-        log(`${pluginId} - ${JSON.stringify(e.toString())}`)
-      })
-      serverCacheDirty = false
+    if (!serverCacheDirty) return
+    // Cleared first, so a score that changes during the write marks the cache
+    // dirty again:
+    serverCacheDirty = false
+    try {
+      await pluginStore.saveServerCache(serverCache)
       serverScores.scoresLastLoaded = Date.now()
-      log(`${pluginId} - Saved server cache`)
+    } catch (error: unknown) {
+      serverCacheDirty = true
+      log.error(`${pluginId} - cannot save the server cache`, error)
     }
   }
 
@@ -197,8 +182,8 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
       if (engine.processedPercent === 1) {
         const isFound = engine.getServerList().includes(serverUrl)
         if (isFound) {
-          saveServerCache().catch(e => {
-            log(`${pluginId} - ${JSON.stringify(e.toString())}`)
+          saveServerCache().catch((error: unknown) => {
+            log.error(`${pluginId} - cannot save the server cache`, error)
           })
           // Early exit because the server cache is no longer dirty after
           // calling saveServerCache
@@ -215,14 +200,87 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
 
   const getInfoPayloadServers = async (): Promise<string[]> => {
     if (instance.infoPayload == null) {
-      log.warn(`info server list list empty`)
+      log(`info server list empty`)
       return []
     }
 
     const servers = Object.keys(instance.infoPayload.blockbookServers)
-    log.warn(`info server list`, servers)
+    log(`info server list`, servers.map(sanitizeServerUri))
 
     return servers
+  }
+
+  // Every wallet of the currency reports the same settings change, so each
+  // change waits for the last one, and a repeat finds nothing left to do:
+  let lastUpdate: Promise<void> = Promise.resolve()
+  const applyServers = async (newSettings: UtxoUserSettings): Promise<void> => {
+    // The stored cache would otherwise replace these settings:
+    await loading
+
+    // Force enableCustomServers to false server list is empty because
+    // an empty server list would cause the wallets to never sync, and
+    // this is unlikely the user's intention.
+    // This means policy change was decided later, which makes
+    // `enableCustomServers` functionally only useful for disabling custom
+    // servers entirely even when passing a list of servers (which could have
+    // been done by passing an empty list to begin with).
+    // In other words, this field is more of an internal field to track whether
+    // to treat the list a static or not (whether to fetch serve lists outside
+    // of the list provided by the user or not).
+    const enableCustomServers =
+      newSettings.enableCustomServers &&
+      newSettings.blockbookServers.length !== 0
+
+    // The list only matters while it is in use:
+    const isServerListMatching = (): boolean => {
+      if (!enableCustomServers) return true
+      const currentCustomServers = Object.keys(serverCache.customServers)
+      const newServers = new Set(newSettings.blockbookServers)
+      const existingServers = new Set(currentCustomServers)
+      if (newServers.size !== existingServers.size) return false
+      for (const server of newSettings.blockbookServers) {
+        if (!existingServers.has(server)) return false
+      }
+      return true
+    }
+
+    // If the settings in effect do not change, then exit early
+    if (
+      enableCustomServers === serverCache.enableCustomServers &&
+      isServerListMatching()
+    ) {
+      return
+    }
+
+    // Stop all engines and clear the server list:
+    const enginesToBeStarted = []
+    const disconnects = []
+    for (const engine of engines) {
+      enginesToBeStarted.push(engine)
+      engine.setServerList([])
+      disconnects.push(engine.stop())
+    }
+    await Promise.all(disconnects)
+    serverScores.clearServerScoreTimes()
+
+    // We must always clear custom servers in order to enforce a policy of
+    // only using the exact customServers provided.
+    serverCache = {
+      ...serverCache,
+      enableCustomServers,
+      customServers: {}
+    }
+    serverCacheDirty = true
+    await saveServerCache()
+    await instance.refreshServers(newSettings.blockbookServers)
+    for (const engine of enginesToBeStarted) {
+      // An engine killed since then stays stopped:
+      if (!engines.includes(engine)) continue
+      // One wallet that cannot start must not keep the others off:
+      await engine.start().catch((error: unknown) => {
+        log.error(`${pluginId} - cannot restart an engine`, error)
+      })
+    }
   }
 
   const instance: PluginState = {
@@ -262,15 +320,19 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     async load(): Promise<PluginState> {
-      try {
-        serverCache = asServerCache(await memlet.getJson(SERVER_CACHE_FILE))
-      } catch (e) {
-        log(`${pluginId}: Failed to load server cache: ${JSON.stringify(e)}`)
-      }
+      loading = (async () => {
+        try {
+          const stored = await pluginStore.loadServerCache()
+          if (stored != null) serverCache = stored
+        } catch (error: unknown) {
+          log.error(`${pluginId} - cannot load the server cache`, error)
+        }
+      })()
+      await loading
 
       // Fetch servers in the background:
-      instance.refreshServers().catch(e => {
-        log(`${pluginId} - ${JSON.stringify(e.toString())}`)
+      instance.refreshServers().catch((error: unknown) => {
+        log.error(`${pluginId} - cannot refresh the servers`, error)
       })
 
       return this
@@ -285,7 +347,11 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     quarantineServer(uri: string, durationMs = SERVER_QUARANTINE_MS): void {
-      log.warn(`${pluginId} - quarantining ${uri} for ${durationMs}ms`)
+      log.warn(
+        `${pluginId} - quarantining ${sanitizeServerUri(
+          uri
+        )} for ${durationMs}ms`
+      )
       quarantineExpiry.set(uri, Date.now() + durationMs)
     },
 
@@ -296,7 +362,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     async clearCache(): Promise<void> {
       serverScores.clearServerScoreTimes()
       serverCacheDirty = true
-      await memlet.delete(SERVER_CACHE_FILE)
+      await pluginStore.clearServerCache()
     },
 
     getLocalServers(
@@ -347,6 +413,7 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
       }
 
       serverScores.serverScoresLoad(serverList, newServers)
+      serverScores.printServers(serverList)
       await saveServerCache()
 
       // Tell the engines about the new servers:
@@ -356,63 +423,12 @@ export function makePluginState(settings: PluginStateSettings): PluginState {
     },
 
     async updateServers(newSettings: UtxoUserSettings): Promise<void> {
-      const isServerListMatching = (): boolean => {
-        const currentCustomServers = Object.keys(serverCache.customServers)
-        const newServers = new Set(newSettings.blockbookServers)
-        const existingServers = new Set(currentCustomServers)
-        if (newServers.size !== existingServers.size) return false
-        for (const server of newSettings.blockbookServers) {
-          if (!existingServers.has(server)) return false
-        }
-        return true
-      }
-
-      // If no changes to the user settings, then exit early
-      if (
-        newSettings.enableCustomServers === serverCache.enableCustomServers &&
-        isServerListMatching()
-      ) {
-        return
-      }
-
-      // Force enableCustomServers to false server list is empty because
-      // an empty server list would cause the wallets to never sync, and
-      // this is unlikely the user's intention.
-      // This means policy change was decided later, which makes
-      // `enableCustomServers` functionally only useful for disabling custom
-      // servers entirely even when passing a list of servers (which could have
-      // been done by passing an empty list to begin with).
-      // In other words, this field is more of an internal field to track whether
-      // to treat the list a static or not (whether to fetch serve lists outside
-      // of the list provided by the user or not).
-      const enableCustomServers =
-        newSettings.enableCustomServers &&
-        newSettings.blockbookServers.length !== 0
-
-      // Stop all engines and clear the server list:
-      const enginesToBeStarted = []
-      const disconnects = []
-      for (const engine of engines) {
-        enginesToBeStarted.push(engine)
-        engine.setServerList([])
-        disconnects.push(engine.stop())
-      }
-      await Promise.all(disconnects)
-      serverScores.clearServerScoreTimes()
-
-      // We must always clear custom servers in order to enforce a policy of
-      // only using the exact customServers provided.
-      serverCache = {
-        ...serverCache,
-        enableCustomServers,
-        customServers: {}
-      }
-      serverCacheDirty = true
-      await saveServerCache()
-      await instance.refreshServers(newSettings.blockbookServers)
-      for (const engine of enginesToBeStarted) {
-        await engine.start()
-      }
+      const update = lastUpdate.then(
+        async () => await applyServers(newSettings)
+      )
+      // The caller handles the error, and the next change still runs:
+      lastUpdate = update.catch(() => undefined)
+      await update
     }
   }
 

@@ -12,11 +12,13 @@ import {
 import { EdgeLog } from 'edge-core-js/types'
 import urlParse from 'url-parse'
 
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { replaceKeyParams } from '../../../util/uriKeyParams'
 import { removeItem } from '../../plugin/utils'
 import { UtxoInitOptions } from '../engine/types'
 import Deferred from './Deferred'
 import { setupWS } from './nodejsWS'
+import { ServerRefusalError } from './ServerRefusalError'
 import { SocketEmitter, SocketEvent } from './SocketEmitter'
 import { pushUpdate, removeIdFromQueue } from './socketQueue'
 import { InnerSocket, InnerSocketCallbacks, ReadyState } from './types'
@@ -127,7 +129,9 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
     queueSize = 50,
     walletId
   } = config
-  log('makeSocket connects to', uri)
+  // The address as the log may show it:
+  const safeUri = sanitizeServerUri(uri)
+  log('makeSocket connects to', safeUri)
   const version = ''
   const socketQueueId = walletId + '==' + uri
   const subscriptions: Subscriptions<any> = {}
@@ -152,7 +156,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const disconnect = (): void => {
-    log.warn('disconnecting from socket', uri)
+    log.warn('disconnecting from socket', safeUri)
     clearTimeout(timer)
     connected = false
     if (socket != null) socket.disconnect()
@@ -166,7 +170,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
         : trackedError instanceof Error
         ? trackedError
         : new Error(String(trackedError))
-    log.warn(`onSocketClose with server ${uri}: ${code} ${errObj.message}`)
+    log.warn(`onSocketClose with server ${safeUri}: ${code} ${errObj.message}`)
     clearTimeout(timer)
     connected = false
     socket = null
@@ -186,7 +190,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onSocketConnect = (): void => {
-    log(`onSocketConnect with server ${uri}`)
+    log(`onSocketConnect with server ${safeUri}`)
     if (cancelConnect) {
       if (socket != null) socket.disconnect()
       return
@@ -207,7 +211,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const wakeUp = (): void => {
-    log(`wakeUp socket with server ${uri}`)
+    log(`wakeUp socket with server ${safeUri}`)
     pushUpdate({
       id: socketQueueId,
       updateFunc: () => {
@@ -219,7 +223,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const doWakeUp = async (): Promise<void> => {
-    log(`doWakeUp socket with server ${uri}`)
+    log(`doWakeUp socket with server ${safeUri}`)
     lastWakeUp = Date.now()
     if (connected && version != null) {
       while (Object.keys(pendingRequests).length < queueSize) {
@@ -285,10 +289,12 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const onTimer = (): void => {
-    log(`socket timer with server ${uri} expired, check if healthCheck needed`)
+    log(
+      `socket timer with server ${safeUri} expired, check if healthCheck needed`
+    )
     const now = Date.now() - TIMER_SLACK
     if (lastKeepAlive + keepAliveMs < now) {
-      log(`submitting healthCheck to server ${uri}`)
+      log(`submitting healthCheck to server ${safeUri}`)
       lastKeepAlive = now
       config
         .healthCheck()
@@ -302,7 +308,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
       if (request.startTime + timeout < now) {
         submitNextTask(
           request.generator,
-          request.generator.throw(new Error(`Timeout for request ${id}`))
+          request.generator.throw(
+            // The same text each time, so a repeated timeout is one failure:
+            new Error(`Timeout for request ${request.task.method}`)
+          )
         )
         removeItem(pendingRequests, id)
       }
@@ -312,7 +321,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
   }
 
   const setupTimer = (): void => {
-    log(`setupTimer with server ${uri}`)
+    log(`setupTimer with server ${safeUri}`)
     let nextWakeUp = lastWakeUp + wakeUpMs
     for (const request of Object.values(pendingRequests)) {
       const to = request.startTime + timeout
@@ -346,12 +355,10 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
             try {
               subscription.cb(subscription.cleaner(responseMessage.data))
             } catch (error) {
-              console.log({
-                uri,
-                error,
-                response: responseMessage,
-                subscription
-              })
+              log.error(
+                `${safeUri} cannot handle a ${subscription.method} notification:`,
+                error
+              )
               throw error
             }
             continue
@@ -366,7 +373,7 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
               if (error != null) {
                 const errorMessage =
                   'message' in error ? error.message : error.connected
-                throw new Error(errorMessage)
+                throw new ServerRefusalError(errorMessage)
               }
               let nextValue
               if (request.task.cleaner != null) {
@@ -379,15 +386,22 @@ export function makeSocket(uri: string, config: SocketConfig): Socket {
                 request.generator.next(nextValue)
               )
             } catch (error) {
-              console.log({ uri, error, response: responseMessage, request })
+              if (error instanceof ServerRefusalError) {
+                // The task knows if it is a failure, and reports it if so:
+                log(`${safeUri} refused ${request.task.method}:`, error)
+              } else {
+                log.error(
+                  `${safeUri} cannot handle the answer to ${request.task.method}:`,
+                  error
+                )
+              }
               submitNextTask(request.generator, request.generator.throw(error))
             }
             continue
           }
 
-          throw new Error(
-            `Unknown message id from incoming ws message: ${message}`
-          )
+          // Without the message, which can hold addresses and amounts:
+          throw new Error('Unknown message id from incoming ws message')
         }
       }
     } catch (e) {

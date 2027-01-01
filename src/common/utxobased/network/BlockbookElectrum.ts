@@ -11,6 +11,7 @@ import {
 } from 'cleaners'
 import { EdgeLog } from 'edge-core-js/types'
 
+import { sanitizeServerUri } from '../../../util/sanitizeServerUri'
 import { EngineEmitter } from '../../plugin/EngineEmitter'
 import { PluginInfo } from '../../plugin/types'
 import { UtxoInitOptions } from '../engine/types'
@@ -135,7 +136,7 @@ export function makeBlockbookElectrum(
     socketEmitter,
     walletId
   } = config
-  log(`makeBlockbookElectrum with uri ${connectionUri}`)
+  log(`makeBlockbookElectrum with uri ${sanitizeServerUri(connectionUri)}`)
 
   const addressToScriptHash = (address: string): string => {
     const scriptPubkey = addressToScriptPubkey({
@@ -249,7 +250,12 @@ export function makeBlockbookElectrum(
         historyError = error
       }
     }
-    if (historyError != null) throw historyError
+    if (historyError != null) {
+      // Not as a refusal, since this server does have the transaction:
+      throw new Error(
+        `cannot get the height of transaction ${txid}: ${String(historyError)}`
+      )
+    }
 
     // The engine reads a fetched transaction's hex, height, outpoints, and
     // outputs. It keeps the date, fee, and input amounts it already stored,
