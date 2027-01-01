@@ -1,24 +1,21 @@
-import { Transaction } from 'altcoin-js'
 import { add, gt, sub } from 'biggystring'
 import { assert } from 'chai'
-import { makeMemoryDisklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyPlugin,
   EdgeTransaction,
   EdgeTransactionEvent,
-  JsonObject,
-  makeFakeIo
+  JsonObject
 } from 'edge-core-js'
 import { afterEach, before, beforeEach, describe, it } from 'mocha'
-import { base16 } from 'rfc4648'
 
-import edgeCorePlugins from '../../../../src/index'
 import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
-import { noOpCallbacks, testLog } from '../../../util/testLog'
-import { makeFakeNativeIo } from '../../../utils'
-import { key } from '../../plugin/CurrencyPlugin.fixtures/common'
+import { readTransaction, verifyInputs } from '../../../util/readTransaction'
+import {
+  makeKeys,
+  makeStoredEngine,
+  OUTSIDE_SCRIPT
+} from '../../../util/storedWallet'
 import {
   HistoryEntry,
   SpendCase,
@@ -26,7 +23,6 @@ import {
 } from './engine.fixtures/common'
 import { fixtures } from './engine.fixtures/walletCases'
 
-const WALLET_ID = '!'
 const POLL_MS = 10
 
 // All the waits of one test share this time. A mocha timeout is always longer,
@@ -34,11 +30,8 @@ const POLL_MS = 10
 const WAIT_MS = 8000
 const SPARE_MS = 2000
 
-/** Pays the hash 11…11, which is the outside address on every chain */
-const OUTSIDE_SCRIPT = `76a914${'11'.repeat(20)}88ac`
-
-const toHex = (bytes: ArrayLike<number>): string =>
-  base16.stringify(bytes).toLowerCase()
+/** These sign in ways that verifyInputs does not know */
+const UNVERIFIED_PLUGINS = ['bitcoincash', 'ecash', 'groestlcoin']
 
 interface StartedWallet {
   engine: EdgeCurrencyEngine
@@ -160,36 +153,6 @@ const findLastEvent = (
 ): EdgeTransactionEvent | undefined =>
   events.filter(({ transaction }) => transaction.txid === txid).pop()
 
-const makePlugin = ({ pluginId }: WalletCaseFixture): EdgeCurrencyPlugin => {
-  const factory = edgeCorePlugins[pluginId]
-  if (typeof factory !== 'function') {
-    throw new TypeError(`No plugin for fixture "${pluginId}"`)
-  }
-  // This io rejects each fetch, so the fees are the chain's defaults. It does
-  // not cover the engine's websockets: see startWallet.
-  const corePlugin = factory({
-    initOptions: {},
-    infoPayload: {},
-    io: { ...makeFakeIo(), random: () => Uint8Array.from(key) },
-    log: testLog,
-    nativeIo: makeFakeNativeIo(),
-    pluginDisklet: makeMemoryDisklet()
-  })
-  return corePlugin as EdgeCurrencyPlugin
-}
-
-const makeKeys = async (fixture: WalletCaseFixture): Promise<JsonObject> => {
-  const { WALLET_TYPE } = fixture
-  const tools = await makePlugin(fixture).makeCurrencyTools()
-  const privateKeys = await tools.createPrivateKey(WALLET_TYPE)
-  const publicKeys = await tools.derivePublicKey({
-    type: WALLET_TYPE,
-    keys: privateKeys,
-    id: WALLET_ID
-  })
-  return { ...privateKeys, ...publicKeys }
-}
-
 const toHistoryEntry = (tx: EdgeTransaction): HistoryEntry => ({
   txid: tx.txid,
   nativeAmount: tx.nativeAmount,
@@ -280,10 +243,12 @@ const receiveIncoming = async (
 
 /**
  * Builds, signs and broadcasts a spend that needs every coin in the wallet, and
- * checks it against the fixture and against what the server got. The coins add
- * up to the balance given, so the outputs and the fee must too.
+ * checks it against the fixture and against what the server got. Each input must
+ * be signed with the key of the coin it spends. The coins add up to the balance
+ * given, so the outputs and the fee must too.
  */
 const spendEverything = async (
+  { pluginId, blockbook }: WalletCaseFixture,
   { engine, server }: StartedWallet,
   keys: JsonObject,
   expected: SpendCase,
@@ -301,18 +266,31 @@ const spendEverything = async (
   assert.equal(sent.txid, txid)
   assert.equal(sent.networkFee, networkFee)
 
-  const { ins, outs } = Transaction.fromHex(signed.signedTx)
+  const tx = readTransaction(signed.signedTx)
   assert.sameMembers(
-    ins.map(({ hash, index }) => `${toHex([...hash].reverse())}:${index}`),
+    tx.inputs.map(({ txid, vout }) => `${txid}:${vout}`),
     inputs
   )
-  const payments = outs.filter(({ script }) => toHex(script) === OUTSIDE_SCRIPT)
+  if (!UNVERIFIED_PLUGINS.includes(pluginId)) {
+    const { incoming, transactions } = blockbook
+    const known = incoming == null ? transactions : [...transactions, incoming]
+    const coins = tx.inputs.map(({ txid, vout }) => {
+      const output = known.find(tx => tx.txid === txid)?.vout[vout]
+      if (output?.hex == null) throw new Error(`No coin ${txid}:${vout}`)
+      return { script: output.hex, value: output.value }
+    })
+    assert.deepEqual(
+      verifyInputs(tx, coins, pluginId),
+      coins.map(() => true)
+    )
+  }
+  const payments = tx.outputs.filter(({ script }) => script === OUTSIDE_SCRIPT)
   assert.deepEqual(
-    payments.map(({ value }) => String(value)),
+    payments.map(({ value }) => value),
     [nativeAmount]
   )
-  const total = outs.reduce(
-    (sum, { value }) => add(sum, String(value)),
+  const total = tx.outputs.reduce(
+    (sum, { value }) => add(sum, value),
     networkFee
   )
   assert.equal(total, balance)
@@ -343,30 +321,12 @@ describe('walletCases.spec', function () {
     keys: JsonObject,
     userSettings: JsonObject = {},
     callbacks: Partial<EdgeCurrencyEngineCallbacks> = {}
-  ): Promise<EdgeCurrencyEngine> => {
-    const walletLocalDisklet = makeMemoryDisklet()
-    for (const [path, table] of Object.entries(fixture.tables)) {
-      await walletLocalDisklet.setText(path, JSON.stringify(table))
-    }
-    return await openForTest(
+  ): Promise<EdgeCurrencyEngine> =>
+    await openForTest(
       async () =>
-        await makePlugin(fixture).makeCurrencyEngine(
-          { type: fixture.WALLET_TYPE, keys, id: WALLET_ID },
-          {
-            callbacks: { ...noOpCallbacks, ...callbacks },
-            log: testLog,
-            walletLocalDisklet,
-            walletLocalEncryptedDisklet: makeMemoryDisklet(),
-            customTokens: {},
-            enabledTokenIds: [],
-            // Without a checkpoint, the engine reports no transaction as new
-            seenTxCheckpoint: String(fixture.blockbook.blockHeight),
-            userSettings
-          }
-        ),
+        await makeStoredEngine(fixture, keys, { callbacks, userSettings }),
       async engine => await engine.killEngine()
     )
-  }
 
   /**
    * Starts an engine against its own fake server, and waits for its sync. Only
@@ -489,6 +449,7 @@ describe('walletCases.spec', function () {
           const { networkFee, txid } = send
 
           const sent = await spendEverything(
+            fixture,
             wallet,
             keys,
             send,
@@ -591,7 +552,13 @@ describe('walletCases.spec', function () {
           const balance = await receiveIncoming(fixture, wallet)
           assert.isTrue(gt(unconfirmedSpend.nativeAmount, fixture.balance))
 
-          await spendEverything(wallet, keys, unconfirmedSpend, balance)
+          await spendEverything(
+            fixture,
+            wallet,
+            keys,
+            unconfirmedSpend,
+            balance
+          )
         })
       }
     })

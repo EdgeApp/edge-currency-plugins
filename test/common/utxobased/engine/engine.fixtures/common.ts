@@ -50,7 +50,8 @@ export interface WalletCaseFixture {
   balance: string
   history: HistoryEntry[]
 
-  // Test names, which start with the TestRail case id they prove
+  // Test names, which start with the TestRail case id they prove. TestRail has no
+  // case for bitcoingold or eboost, so theirs start with none.
   historyCase: string
   resyncCase: string
 
@@ -85,12 +86,14 @@ export interface SpendCase {
   txid: string
 
   // The signed bytes, in hex. A segwit signature is not part of the txid, so
-  // only these show a wrong one. Before changing this value, verify the ECDSA
-  // signature of each input with code that uses neither altcoin-js nor src/, as
-  // was done for the value here. Check it against the input's public key, which
-  // must hash to the coin's script, and the chain's sighash: BIP143 for a segwit
-  // input, BIP143 with the fork id for any bitcoincash or ecash input, else the
-  // legacy one. The hash is double SHA-256, but single on groestlcoin.
+  // only these show a wrong one. The send cases check each signature with
+  // verifyInputs, which uses neither altcoin-js nor src/. It does not know the
+  // rules of bitcoincash, ecash and groestlcoin. Before changing this value for
+  // one of those, verify the ECDSA signature of each input with other code of
+  // that kind, as was done for the value here. Check it against the input's
+  // public key, which must hash to the coin's script, and the chain's sighash:
+  // BIP143 with the fork id for any bitcoincash or ecash input, and BIP143 over a
+  // single SHA-256 for a segwit groestlcoin input.
   signedTx: string
 
   // Each coin it spends, as txid:vout
