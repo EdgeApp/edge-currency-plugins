@@ -1708,22 +1708,21 @@ const processDataLayerUtxos = async (
   )
   const utxoIdsToRemove: string[] = []
   const currentUtxos = await common.dataLayer.fetchUtxos({ scriptPubkey })
+  let currentBalance = '0'
 
   //
   // Modify existing UTXO set
   //
 
-  let oldBalance = '0'
   for (const utxo of currentUtxos) {
     if (utxo == null)
       throw new Error(
         'Unexpected undefined utxo when processing unspent transactions'
       )
     if (!utxo.spent) {
-      // Accumulate over the current address balance
-      oldBalance = add(utxo.value, oldBalance)
+      // Accumulate over the balance of the UTXOs being replaced
+      currentBalance = add(utxo.value, currentBalance)
     }
-
     // If the UTXO isn't present in the update UTXO set, then it is spent or dropped.
     // Remove it from the database if so
     if (updatedUtxos[utxo.id] == null) {
@@ -1752,11 +1751,30 @@ const processDataLayerUtxos = async (
   // Balance update
   //
 
+  // Compare with both the saved balance and the coins just replaced. They can
+  // differ, since a confirmation removes coins without touching the balance,
+  // and a repaired address has no saved balance:
+  const address = await common.dataLayer.fetchAddress(scriptPubkey)
+  const oldBalance = address?.balance ?? '0'
+
   // Address balance and emit address balance change event
-  if (newBalance !== oldBalance) {
+  if (newBalance !== oldBalance || newBalance !== currentBalance) {
+    if (address == null) {
+      throw new Error('address not found when processing UTXO transactions')
+    }
+
+    // Save the balance before reporting it, so a failed save is tried again
+    // with the next server answer:
+    await common.dataLayer.saveAddress({
+      ...address,
+      balance: newBalance,
+      used: true
+    })
+
     common.log('address balance changed:', {
       scriptPubkey,
       oldBalance,
+      currentBalance,
       newBalance
     })
     common.emitter.emit(
@@ -1769,19 +1787,6 @@ const processDataLayerUtxos = async (
         }
       ]
     )
-
-    // Update balances for address that have this scriptPubkey
-    const address = await common.dataLayer.fetchAddress(scriptPubkey)
-
-    if (address == null) {
-      throw new Error('address not found when processing UTXO transactions')
-    }
-
-    await common.dataLayer.saveAddress({
-      ...address,
-      balance: newBalance,
-      used: true
-    })
   }
 
   // Extend the lookahead first, as in processAddressForTransactions:

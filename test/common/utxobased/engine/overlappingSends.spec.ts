@@ -11,6 +11,7 @@ import {
 
 import { AddressPath } from '../../../../src/common/plugin/types'
 import { makeDataLayer } from '../../../../src/common/utxobased/db/DataLayer'
+import { fromEdgeTransaction } from '../../../../src/common/utxobased/db/Models/TransactionData'
 import {
   TransactionData,
   UtxoData
@@ -703,6 +704,32 @@ describe('overlapping sends', function () {
         global.clearTimeout = clearTimeout
       }
       expect(retries.size).to.equal(0)
+    })
+
+    it('corrects the balance after a confirmation removes a coin', async function () {
+      const funds = makeCoins(3)
+      const state = await syncWallet(funds)
+      const send = await makeSend(SEND_VALUE, [funds[0]])
+      const change = changeOf(send)
+      await engine.saveTx(send)
+
+      // An answer from before the server saw the send brings its coin back:
+      await answer(state, funds)
+      await waitFor('the older answer', async () =>
+        (await spendableCoins()).includes(funds[0].coin.id)
+      )
+
+      // The send confirms, which removes the coin:
+      state.txs.push(fromEdgeTransaction(send))
+      mineBlock(state)
+      await waitFor(
+        'the confirmation',
+        async () => !(await spendableCoins()).includes(funds[0].coin.id)
+      )
+
+      // The next answer agrees with the stored coins:
+      await answer(state, funds.slice(1))
+      await expectWallet([...funds.slice(1).map(fundCoin), change])
     })
   })
 })

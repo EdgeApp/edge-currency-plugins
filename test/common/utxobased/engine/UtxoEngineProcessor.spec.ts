@@ -2,9 +2,15 @@ import { Mutex } from 'async-mutex'
 import { expect } from 'chai'
 import { makeMemoryDisklet } from 'disklet'
 
-import { EngineEmitter } from '../../../../src/common/plugin/EngineEmitter'
+import {
+  EngineEmitter,
+  EngineEvent
+} from '../../../../src/common/plugin/EngineEmitter'
 import { makeDataLayer } from '../../../../src/common/utxobased/db/DataLayer'
-import { makeAddressData } from '../../../../src/common/utxobased/db/types'
+import {
+  makeAddressData,
+  UtxoData
+} from '../../../../src/common/utxobased/db/types'
 import AwaitLock from '../../../../src/common/utxobased/engine/await-lock'
 import {
   makeUtxoEngineProcessor,
@@ -13,6 +19,7 @@ import {
   UtxoEngineProcessorConfig
 } from '../../../../src/common/utxobased/engine/UtxoEngineProcessor'
 import { info as bitcoin } from '../../../../src/common/utxobased/info/bitcoin'
+import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 import { testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakePluginInfo } from '../../../utils'
 
@@ -219,6 +226,94 @@ describe('pickNextTask with server answers', function () {
         20000,
         10000
       ])
+    })
+  })
+
+  describe('reports the balance', function () {
+    /** Has the server list these coins, and saves the answer */
+    const answer = async (
+      common: CommonParams,
+      utxos: UtxoData[]
+    ): Promise<void> => {
+      common.taskCache.dataLayerUtxoCache[SCRIPT_PUBKEY] = {
+        full: true,
+        path,
+        utxos
+      }
+      await pickTask(common)
+    }
+
+    const makeCoin = (id: number): UtxoData => ({
+      id: `${String(id).repeat(64)}_0`,
+      txid: String(id).repeat(64),
+      vout: 0,
+      value: '100',
+      scriptPubkey: SCRIPT_PUBKEY,
+      script: SCRIPT_PUBKEY,
+      scriptType: ScriptTypeEnum.p2wpkh,
+      blockHeight: 1,
+      spent: false
+    })
+
+    const watchBalance = (common: CommonParams): string[] => {
+      const out: string[] = []
+      common.emitter.on(
+        EngineEvent.ADDRESS_BALANCE_CHANGED,
+        async (_currencyCode, changes) => {
+          out.push(...changes.map(change => change.balance))
+        }
+      )
+      return out
+    }
+
+    it('when an address with no saved balance is emptied', async function () {
+      const common = await makeCommon()
+      const balances = watchBalance(common)
+      await common.dataLayer.saveUtxo(makeCoin(1))
+
+      await answer(common, [])
+
+      expect(balances).to.deep.equal(['0'])
+    })
+
+    it('later when the emptied address is missing', async function () {
+      const common = await makeCommon()
+      const { dataLayer, pendingTimeouts } = common
+      const balances = watchBalance(common)
+      await dataLayer.saveUtxo(makeCoin(1))
+      dataLayer.fetchAddress = async () => undefined
+
+      await answer(common, [])
+
+      expect(balances).to.deep.equal([])
+      expect(pendingTimeouts.size).to.equal(1)
+      pendingTimeouts.forEach(timeout => clearTimeout(timeout))
+    })
+
+    it('once it is saved', async function () {
+      const common = await makeCommon()
+      const { dataLayer, pendingTimeouts } = common
+      const balances = watchBalance(common)
+      await answer(common, [makeCoin(1)])
+      expect(balances).to.deep.equal(['100'])
+
+      // The save after a payment fails, so nothing is reported:
+      const { saveAddress } = dataLayer
+      dataLayer.saveAddress = async () => {
+        throw new Error('disk failure')
+      }
+      await answer(common, [makeCoin(1), makeCoin(2)])
+      dataLayer.saveAddress = saveAddress
+      pendingTimeouts.forEach(timeout => clearTimeout(timeout))
+      expect(balances).to.deep.equal(['100'])
+
+      // The next answer is the same, and does report it:
+      await answer(common, [makeCoin(1), makeCoin(2)])
+      expect(balances).to.deep.equal(['100', '200'])
+
+      // Nothing changed, so nothing is reported:
+      await answer(common, [makeCoin(1), makeCoin(2)])
+      expect(balances).to.deep.equal(['100', '200'])
     })
   })
 })
