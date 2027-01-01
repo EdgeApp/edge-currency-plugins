@@ -1,23 +1,21 @@
 import { add, gt, sub } from 'biggystring'
 import { assert } from 'chai'
-import { makeMemoryDisklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyPlugin,
   EdgeTransaction,
   EdgeTransactionEvent,
-  JsonObject,
-  makeFakeIo
+  JsonObject
 } from 'edge-core-js'
 import { afterEach, before, beforeEach, describe, it } from 'mocha'
 
-import edgeCorePlugins from '../../../../src/index'
 import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
 import { readTransaction, verifyInputs } from '../../../util/readTransaction'
-import { noOpCallbacks, testLog } from '../../../util/testLog'
-import { makeFakeNativeIo } from '../../../utils'
-import { key } from '../../plugin/CurrencyPlugin.fixtures/common'
+import {
+  makeKeys,
+  makeStoredEngine,
+  OUTSIDE_SCRIPT
+} from '../../../util/storedWallet'
 import {
   HistoryEntry,
   SpendCase,
@@ -25,16 +23,12 @@ import {
 } from './engine.fixtures/common'
 import { fixtures } from './engine.fixtures/walletCases'
 
-const WALLET_ID = '!'
 const POLL_MS = 10
 
 // All the waits of one test share this time. A mocha timeout is always longer,
 // so a test that waits in vain fails with the name of what it waited for.
 const WAIT_MS = 8000
 const SPARE_MS = 2000
-
-/** Pays the hash 11…11, which is the outside address on every chain */
-const OUTSIDE_SCRIPT = `76a914${'11'.repeat(20)}88ac`
 
 /** These sign in ways that verifyInputs does not know */
 const UNVERIFIED_PLUGINS = ['bitcoincash', 'ecash', 'groestlcoin']
@@ -158,36 +152,6 @@ const findLastEvent = (
   txid: string
 ): EdgeTransactionEvent | undefined =>
   events.filter(({ transaction }) => transaction.txid === txid).pop()
-
-const makePlugin = ({ pluginId }: WalletCaseFixture): EdgeCurrencyPlugin => {
-  const factory = edgeCorePlugins[pluginId]
-  if (typeof factory !== 'function') {
-    throw new TypeError(`No plugin for fixture "${pluginId}"`)
-  }
-  // This io rejects each fetch, so the fees are the chain's defaults. It does
-  // not cover the engine's websockets: see startWallet.
-  const corePlugin = factory({
-    initOptions: {},
-    infoPayload: {},
-    io: { ...makeFakeIo(), random: () => Uint8Array.from(key) },
-    log: testLog,
-    nativeIo: makeFakeNativeIo(),
-    pluginDisklet: makeMemoryDisklet()
-  })
-  return corePlugin as EdgeCurrencyPlugin
-}
-
-const makeKeys = async (fixture: WalletCaseFixture): Promise<JsonObject> => {
-  const { WALLET_TYPE } = fixture
-  const tools = await makePlugin(fixture).makeCurrencyTools()
-  const privateKeys = await tools.createPrivateKey(WALLET_TYPE)
-  const publicKeys = await tools.derivePublicKey({
-    type: WALLET_TYPE,
-    keys: privateKeys,
-    id: WALLET_ID
-  })
-  return { ...privateKeys, ...publicKeys }
-}
 
 const toHistoryEntry = (tx: EdgeTransaction): HistoryEntry => ({
   txid: tx.txid,
@@ -357,30 +321,12 @@ describe('walletCases.spec', function () {
     keys: JsonObject,
     userSettings: JsonObject = {},
     callbacks: Partial<EdgeCurrencyEngineCallbacks> = {}
-  ): Promise<EdgeCurrencyEngine> => {
-    const walletLocalDisklet = makeMemoryDisklet()
-    for (const [path, table] of Object.entries(fixture.tables)) {
-      await walletLocalDisklet.setText(path, JSON.stringify(table))
-    }
-    return await openForTest(
+  ): Promise<EdgeCurrencyEngine> =>
+    await openForTest(
       async () =>
-        await makePlugin(fixture).makeCurrencyEngine(
-          { type: fixture.WALLET_TYPE, keys, id: WALLET_ID },
-          {
-            callbacks: { ...noOpCallbacks, ...callbacks },
-            log: testLog,
-            walletLocalDisklet,
-            walletLocalEncryptedDisklet: makeMemoryDisklet(),
-            customTokens: {},
-            enabledTokenIds: [],
-            // Without a checkpoint, the engine reports no transaction as new
-            seenTxCheckpoint: String(fixture.blockbook.blockHeight),
-            userSettings
-          }
-        ),
+        await makeStoredEngine(fixture, keys, { callbacks, userSettings }),
       async engine => await engine.killEngine()
     )
-  }
 
   /**
    * Starts an engine against its own fake server, and waits for its sync. Only
