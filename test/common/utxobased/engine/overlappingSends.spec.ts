@@ -24,7 +24,11 @@ import {
 import { info as bitcoin } from '../../../../src/common/utxobased/info/bitcoin'
 import { ScriptTypeEnum } from '../../../../src/common/utxobased/keymanager/keymanager'
 import edgeCorePlugins from '../../../../src/index'
-import { FakeBlockbook, makeFakeBlockbook } from '../../../util/fakeBlockbook'
+import {
+  FakeBlockbook,
+  makeFakeBlockbook,
+  NO_ANSWER
+} from '../../../util/fakeBlockbook'
 import { noOp, testLog } from '../../../util/testLog'
 import { makeFakeIo, makeFakeNativeIo } from '../../../utils'
 
@@ -556,6 +560,19 @@ describe('overlapping sends', function () {
       notify(state, 'subscribeAddresses', { address, tx: wireTx(tx, 0) })
     }
 
+    /**
+     * The engine looks for work after every message, but can do so before it
+     * has queued the coins in an answer, so this sends it a few more.
+     */
+    const wakeEngine = async (state: ServerState): Promise<void> => {
+      const { address } = walletTools.getAddress(receivePath(5))
+      for (let i = 0; i < 4; ++i) {
+        const tx = wireTx(state.txs[0], 0)
+        notify(state, 'subscribeAddresses', { address, tx })
+        await snooze(300)
+      }
+    }
+
     /** Changes the coins, and gives the engine time to act on the answer */
     const answer = async (state: ServerState, funds: Fund[]): Promise<void> => {
       const before = server.requests.length
@@ -565,14 +582,7 @@ describe('overlapping sends', function () {
           .slice(before)
           .some(({ method }) => method === 'getAccountUtxo')
       )
-      // The engine looks for work after every message, but can do so before it
-      // has queued the coins in this answer, so send a few more:
-      const { address } = walletTools.getAddress(receivePath(5))
-      for (let i = 0; i < 4; ++i) {
-        const tx = wireTx(funds[0].tx, 0)
-        notify(state, 'subscribeAddresses', { address, tx })
-        await snooze(300)
-      }
+      await wakeEngine(state)
     }
 
     const mineBlock = (state: ServerState): void => {
@@ -631,6 +641,42 @@ describe('overlapping sends', function () {
         changeOf(send)
       ])
     })
+
+    for (const order of [
+      [0, 1],
+      [1, 0]
+    ]) {
+      const title = order[0] === 0 ? 'together' : 'out of order'
+      it(`keeps the newer of two answers that arrive ${title}`, async function () {
+        const funds = makeCoins(4)
+        const state = await syncWallet(funds.slice(0, 1))
+        const { address } = walletTools.getAddress(receivePath(0))
+        const { answer: usualAnswer } = server
+
+        // The server is slow, and answers two requests at once:
+        const replies: Array<(data: unknown) => void> = []
+        server.answer = (request, reply) => {
+          const { method, params } = request
+          if (method === 'getAccountUtxo' && params.descriptor === address) {
+            replies.push(reply)
+            return NO_ANSWER
+          }
+          return usualAnswer?.(request, reply)
+        }
+        changeCoins(state, funds.slice(0, 2))
+        await waitFor('the first request', () => replies.length === 1)
+        changeCoins(state, funds.slice(1, 3))
+        await waitFor('the second request', () => replies.length === 2)
+        for (const n of order) replies[n](funds.slice(n, n + 2).map(wireCoin))
+        server.answer = usualAnswer
+        await wakeEngine(state)
+        await expectWallet(funds.slice(1, 3).map(fundCoin))
+
+        // Nothing is left over for the next answer:
+        await answer(state, funds.slice(3))
+        await expectWallet(funds.slice(3).map(fundCoin))
+      })
+    }
 
     it('saves a send while its coin confirms', async function () {
       // One unconfirmed transaction with many outputs of the wallet's. The

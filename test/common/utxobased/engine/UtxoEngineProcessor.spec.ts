@@ -81,6 +81,8 @@ describe('pickNextTask with addresses Electrum answered', function () {
 describe('pickNextTask with server answers', function () {
   const ADDRESS = 'address-1'
   const SCRIPT_PUBKEY = 'script-1'
+  const OTHER_ADDRESS = 'address-2'
+  const OTHER_SCRIPT_PUBKEY = 'script-2'
   const SERVER = 'wss://example.com'
   const path = { format: 'bip84' as const, changeIndex: 0 as const }
 
@@ -100,6 +102,8 @@ describe('pickNextTask with server answers', function () {
       log: testLog,
       pendingTimeouts: new Set(),
       utxoRetries: new Map(),
+      utxoQueryCount: 0,
+      answeredUtxoQueries: new Map(),
       pluginInfo: bitcoin,
       serverStates: {
         getServerState: () => ({ blockSubscriptionStatus: 'subscribed' })
@@ -146,8 +150,9 @@ describe('pickNextTask with server answers', function () {
         return []
       }
       common.taskCache.dataLayerUtxoCache[SCRIPT_PUBKEY] = {
-        full: true,
         path,
+        requiredCount: 0,
+        txHexes: new Map(),
         utxos: []
       }
 
@@ -229,6 +234,351 @@ describe('pickNextTask with server answers', function () {
     })
   })
 
+  describe('gathers the coins of a legacy address', function () {
+    const legacyPath = { format: 'bip44' as const, changeIndex: 0 as const }
+    const [txidA, txidB, txidC] = ['aa', 'bb', 'cc'].map(hex => hex.repeat(32))
+
+    /** A wallet whose open requests yield what they ask for */
+    const makeLegacyCommon = async (): Promise<CommonParams> => {
+      const common = await makeCommon()
+      await common.dataLayer.saveAddress(
+        makeAddressData({
+          scriptPubkey: SCRIPT_PUBKEY,
+          path: { ...legacyPath, addressIndex: 0 }
+        })
+      )
+      const request = function* (_serverUri: string, subject: string): any {
+        return yield subject
+      }
+      Object.assign(common.serverStates, {
+        getServerState: () => ({
+          addresses: new Set(),
+          blockSubscriptionStatus: 'subscribed'
+        }),
+        serverCanGetAddress: () => true,
+        serverCanGetTx: () => true,
+        transactionQueryTask: request,
+        utxoListQueryTask: request
+      })
+      Object.assign(common.walletTools, {
+        addressToScriptPubkey: () => SCRIPT_PUBKEY
+      })
+      return common
+    }
+
+    const askForCoins = (common: CommonParams): void => {
+      common.taskCache.addressForUtxosCache[ADDRESS] = {
+        path: legacyPath,
+        processing: false
+      }
+    }
+    // The server's replies, in the type that an open task takes:
+    const coins = (...txids: string[]): never =>
+      (txids.map(txid => ({ txid, vout: 0, value: '100' })) as unknown) as never
+    const tx = (txid: string): never =>
+      (({
+        txid,
+        hex: txid.slice(0, 4),
+        blockHeight: 1,
+        vin: [],
+        vout: []
+      } as unknown) as never)
+
+    /** Has the server answer with these coins, while none is waiting */
+    const answerCoins = async (
+      common: CommonParams,
+      ...txids: string[]
+    ): Promise<void> => {
+      askForCoins(common)
+      const task = pickNextTask(common, SERVER)
+      expect((await task.next()).value).to.equal(ADDRESS)
+      await task.next(coins(...txids))
+    }
+
+    /** Runs a task whose requests should be for these transactions, in order */
+    const fetchTxs = async (
+      common: CommonParams,
+      ...txids: string[]
+    ): Promise<void> => {
+      const task = pickNextTask(common, SERVER)
+      let result = await task.next()
+      for (const txid of txids) {
+        expect(result.value).to.equal(txid)
+        result = await task.next(tx(txid))
+      }
+      expect(result.done).to.equal(true)
+    }
+
+    const expectGathered = (common: CommonParams, ...txids: string[]): void => {
+      const { blockbookUtxoCache, dataLayerUtxoCache } = common.taskCache
+      expect(blockbookUtxoCache).to.deep.equal({})
+      const { requiredCount, utxos } = dataLayerUtxoCache[SCRIPT_PUBKEY]
+      expect(requiredCount).to.equal(txids.length)
+      expect(
+        utxos.map(({ txid, script }) => ({ txid, script }))
+      ).to.have.deep.members(
+        txids.map(txid => ({ txid, script: txid.slice(0, 4) }))
+      )
+    }
+
+    it('from a newer answer, without fetching a transaction again', async function () {
+      const common = await makeLegacyCommon()
+      await answerCoins(common, txidA, txidB)
+      const first = pickNextTask(common, SERVER)
+      expect((await first.next()).value).to.equal(txidA)
+
+      // This task gets the other coin, and then the newer answer:
+      askForCoins(common)
+      const second = pickNextTask(common, SERVER)
+      expect((await second.next()).value).to.equal(txidB)
+      expect((await second.next(tx(txidB))).value).to.equal(ADDRESS)
+      await second.next(coins(txidA, txidB, txidC))
+
+      // The transaction of the older answer's other coin comes after it:
+      await first.next(tx(txidA))
+      await fetchTxs(common, txidC)
+      expectGathered(common, txidA, txidB, txidC)
+    })
+
+    it('without those of an older answer', async function () {
+      const common = await makeLegacyCommon()
+      await answerCoins(common, txidA)
+      const older = pickNextTask(common, SERVER)
+      expect((await older.next()).value).to.equal(txidA)
+      await answerCoins(common, txidB, txidC)
+      await older.next(tx(txidA))
+
+      await fetchTxs(common, txidB, txidC)
+      expectGathered(common, txidB, txidC)
+    })
+
+    it('that a newer answer no longer lists', async function () {
+      const common = await makeLegacyCommon()
+      askForCoins(common)
+      const firstQuery = pickNextTask(common, SERVER)
+      await firstQuery.next()
+      askForCoins(common)
+      const secondQuery = pickNextTask(common, SERVER)
+      await secondQuery.next()
+
+      // The second answer arrives while a coin of the first still waits:
+      await firstQuery.next(coins(txidA, txidB))
+      const older = pickNextTask(common, SERVER)
+      expect((await older.next()).value).to.equal(txidA)
+      await secondQuery.next(coins(txidC))
+      await older.next(tx(txidA))
+
+      await fetchTxs(common, txidC)
+      expectGathered(common, txidC)
+    })
+
+    it('that a newer answer lists too', async function () {
+      const common = await makeLegacyCommon()
+      askForCoins(common)
+      const firstQuery = pickNextTask(common, SERVER)
+      await firstQuery.next()
+      askForCoins(common)
+      const secondQuery = pickNextTask(common, SERVER)
+      await secondQuery.next()
+
+      // A task waits for one coin of the older answer. Once it has that, it
+      // must leave the other one to the newer answer:
+      await firstQuery.next(coins(txidA, txidB))
+      const older = pickNextTask(common, SERVER)
+      expect((await older.next()).value).to.equal(txidA)
+      await secondQuery.next(coins(txidB, txidC))
+      expect((await older.next(tx(txidA))).done).to.equal(true)
+
+      await fetchTxs(common, txidB, txidC)
+      expectGathered(common, txidB, txidC)
+    })
+
+    it('for each address, whichever is answered first', async function () {
+      const common = await makeLegacyCommon()
+      const { taskCache } = common
+      await common.dataLayer.saveAddress(
+        makeAddressData({
+          scriptPubkey: OTHER_SCRIPT_PUBKEY,
+          path: { ...legacyPath, addressIndex: 1 }
+        })
+      )
+      Object.assign(common.walletTools, {
+        addressToScriptPubkey: (address: string) =>
+          address === ADDRESS ? SCRIPT_PUBKEY : OTHER_SCRIPT_PUBKEY
+      })
+      askForCoins(common)
+      const first = pickNextTask(common, SERVER)
+      expect((await first.next()).value).to.equal(ADDRESS)
+      taskCache.addressForUtxosCache[OTHER_ADDRESS] = {
+        path: legacyPath,
+        processing: false
+      }
+      const second = pickNextTask(common, SERVER)
+      expect((await second.next()).value).to.equal(OTHER_ADDRESS)
+
+      await second.next(coins(txidB))
+      await first.next(coins(txidA))
+      expect(taskCache.dataLayerUtxoCache).to.have.all.keys(
+        SCRIPT_PUBKEY,
+        OTHER_SCRIPT_PUBKEY
+      )
+    })
+
+    it('from a second server that answers later', async function () {
+      const common = await makeLegacyCommon()
+      askForCoins(common)
+      const slow = pickNextTask(common, SERVER)
+      await slow.next()
+      askForCoins(common)
+      const behind = pickNextTask(common, 'wss://other.example.com')
+      await behind.next()
+
+      // The server that was asked last is behind, and answers first:
+      await behind.next(coins(txidA))
+      await slow.next(coins(txidA, txidB))
+      await fetchTxs(common, txidA, txidB)
+      expectGathered(common, txidA, txidB)
+    })
+
+    it('that an answer lists twice', async function () {
+      const common = await makeLegacyCommon()
+      await answerCoins(common, txidA, txidA)
+      await fetchTxs(common, txidA)
+      expectGathered(common, txidA)
+    })
+
+    it('again after a request fails', async function () {
+      const common = await makeLegacyCommon()
+      await answerCoins(common, txidA)
+      const task = pickNextTask(common, SERVER)
+      expect((await task.next()).value).to.equal(txidA)
+      await task.throw(new Error('Timeout'))
+
+      await fetchTxs(common, txidA)
+      expectGathered(common, txidA)
+    })
+
+    it('and still subscribes to an address that has none', async function () {
+      const common = await makeLegacyCommon()
+      const serverState = {
+        addresses: new Set<string>(),
+        blockSubscriptionStatus: 'subscribed'
+      }
+      Object.assign(common.serverStates, { getServerState: () => serverState })
+      await answerCoins(common)
+      expect([...serverState.addresses]).to.deep.equal([])
+      // Saves that answer:
+      await fetchTxs(common)
+      await answerCoins(common, txidA)
+      expect([...serverState.addresses]).to.deep.equal([ADDRESS])
+    })
+
+    /** Makes the next read of a stored transaction fail */
+    const failNextRead = (common: CommonParams): void => {
+      const { fetchTransactions } = common.dataLayer
+      common.dataLayer.fetchTransactions = async () => {
+        common.dataLayer.fetchTransactions = fetchTransactions
+        throw new Error('Failed read')
+      }
+    }
+
+    /** Runs a task, and returns the callbacks of the retries it starts */
+    const collectRetries = async (
+      task: () => Promise<unknown>
+    ): Promise<Array<() => void>> => {
+      const { setTimeout } = global
+      const out: Array<() => void> = []
+      const fakeSetTimeout = (callback: () => void, delay?: number): unknown =>
+        delay === 10000 ? out.push(callback) : setTimeout(callback, delay)
+      global.setTimeout = (fakeSetTimeout as unknown) as typeof setTimeout
+      try {
+        await task()
+      } finally {
+        global.setTimeout = setTimeout
+      }
+      return out
+    }
+
+    it('from another answer after a failed read', async function () {
+      const common = await makeLegacyCommon()
+      const { taskCache } = common
+      await answerCoins(common, txidA, txidB)
+      failNextRead(common)
+      await fetchTxs(common)
+      const retries = await collectRetries(async () => await pickTask(common))
+      expect(retries.length).to.equal(1)
+      expect(taskCache.dataLayerUtxoCache).to.deep.equal({})
+      // The other coin is not fetched for an answer that is gone:
+      await fetchTxs(common)
+      expect(taskCache.blockbookUtxoCache).to.deep.equal({})
+
+      retries[0]()
+      const task = pickNextTask(common, SERVER)
+      expect((await task.next()).value).to.equal(ADDRESS)
+      await task.next(coins(txidA, txidB))
+      await fetchTxs(common, txidA, txidB)
+      expectGathered(common, txidA, txidB)
+    })
+
+    it('from a newer answer when a read of the older one fails', async function () {
+      const common = await makeLegacyCommon()
+      const { dataLayer } = common
+      const { fetchTransactions } = dataLayer
+      await answerCoins(common, txidA)
+      let failRead = (_error: Error): void => undefined
+      dataLayer.fetchTransactions = async () => {
+        dataLayer.fetchTransactions = fetchTransactions
+        return await new Promise((resolve, reject) => {
+          failRead = reject
+        })
+      }
+      // This runs up to the read:
+      const older = pickTask(common)
+      expect(dataLayer.fetchTransactions).to.equal(fetchTransactions)
+
+      await answerCoins(common, txidB)
+      failRead(new Error('Failed read'))
+      await older
+      expect(common.pendingTimeouts.size).to.equal(0)
+      await fetchTxs(common, txidB)
+      expectGathered(common, txidB)
+      expect(common.pendingTimeouts.size).to.equal(0)
+    })
+
+    it('again when a read fails while an older answer is saved', async function () {
+      const common = await makeLegacyCommon()
+      const { taskCache } = common
+      await answerCoins(common, txidA)
+      await fetchTxs(common, txidA)
+      const release = await common.utxoLock.acquire()
+      const older = pickTask(common)
+
+      await answerCoins(common, txidB)
+      failNextRead(common)
+      await fetchTxs(common)
+      const retries = await collectRetries(async () => {
+        const newer = pickTask(common)
+        release()
+        await Promise.all([older, newer])
+      })
+      expect(retries.length).to.equal(1)
+      retries[0]()
+      expect(taskCache.addressForUtxosCache).to.have.all.keys(ADDRESS)
+    })
+
+    it('from a newer answer when a request of the older one fails', async function () {
+      const common = await makeLegacyCommon()
+      await answerCoins(common, txidA)
+      const older = pickNextTask(common, SERVER)
+      expect((await older.next()).value).to.equal(txidA)
+      await answerCoins(common, txidA, txidB)
+      await older.throw(new Error('Timeout'))
+
+      await fetchTxs(common, txidA, txidB)
+      expectGathered(common, txidA, txidB)
+    })
+  })
+
   describe('reports the balance', function () {
     /** Has the server list these coins, and saves the answer */
     const answer = async (
@@ -236,8 +586,9 @@ describe('pickNextTask with server answers', function () {
       utxos: UtxoData[]
     ): Promise<void> => {
       common.taskCache.dataLayerUtxoCache[SCRIPT_PUBKEY] = {
-        full: true,
         path,
+        requiredCount: utxos.length,
+        txHexes: new Map(),
         utxos
       }
       await pickTask(common)
