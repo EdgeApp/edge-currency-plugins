@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- fixed: Overlapping saves of two sends, or of a send and a server update, could leave a spent coin marked as spendable and the wallet balance wrong until the address was next refreshed.
+- fixed: A server update about an address that could not be saved is asked for again, where later updates about the address used to be ignored.
+- fixed: Two server updates about one address that arrive together are kept apart, where their mixed coins could leave a coin missing or a spent coin spendable through later updates.
+- fixed: A wrong address balance is corrected by the next server update, where it could stay wrong once a confirmation had removed the coin behind it.
+
 ## 3.18.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.
