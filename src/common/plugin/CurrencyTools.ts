@@ -21,7 +21,6 @@ import {
   getSupportedFormats,
   inferPrivateKeyFormat,
   PrivateKey,
-  PrivateKeyFormat,
   PublicKey
 } from '../utxobased/keymanager/cleaners'
 import { EncodeUriMetadata, ExtendedParseUri, PluginInfo } from './types'
@@ -255,23 +254,24 @@ export function makeCurrencyTools(
       const { keys = {} } = walletInfo
       const forks = engineInfo.forks ?? []
 
+      // View-only wallets nest their public key one level deeper than the
+      // public wallet info does:
+      const nestedKey = findPublicKey(keys.publicKeys)
+      const publicKey = nestedKey ?? findPublicKey(keys)
+
       // The new wallet derives its own public keys if it can:
-      if (keys[`${coinInfo.name}Key`] != null) {
+      if (keys[`${coinInfo.name}Key`] != null || publicKey == null) {
         const { format = 'bip32' } = keys
         return forks
           .filter(network => getFormatsForNetwork(network).includes(format))
           .map(network => `wallet:${network}`)
       }
 
-      // View-only wallets nest their public key one level deeper than the
-      // public wallet info does. The core fills in a missing format with
-      // a default, so trust the nested keys more than the stored format:
-      const nestedKey = findPublicKey(keys.publicKeys)
-      const format: PrivateKeyFormat =
-        nestedKey != null
-          ? inferPrivateKeyFormat(nestedKey)
-          : asMaybe(asPrivateKeyFormat)(keys.format) ??
-            inferPrivateKeyFormat(findPublicKey(keys) ?? { publicKeys: {} })
+      // The core fills in a missing format with a default,
+      // so trust the nested keys more than the stored format:
+      const storedFormat =
+        nestedKey == null ? asMaybe(asPrivateKeyFormat)(keys.format) : undefined
+      const format = storedFormat ?? inferPrivateKeyFormat(publicKey)
 
       // The new wallet gets the same public keys, so it has to read them:
       const formats = getSupportedFormats(engineInfo, format)
