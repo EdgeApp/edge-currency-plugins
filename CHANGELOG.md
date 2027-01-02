@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- added: Support view-only wallets, whose keys hold public keys alone. Their format is inferred from those keys, so `getSplittableTypes` answers as it does for the full wallet.
+- added: Support view-only wallets, whose keys hold public keys alone. Their format is inferred from those keys, so `getSplittableTypes` answers as it does for the full wallet, except for forks that cannot read the same public keys.
 
 ## 3.18.1 (2026-12-26)
 

@@ -28,7 +28,17 @@ async function makeTools(pluginId: string): Promise<EdgeCurrencyTools> {
   return await plugin.makeCurrencyTools()
 }
 
-const cases = [
+interface SplitCase {
+  pluginId: string
+  format: string
+  publicFormats: string[]
+  splits: string[]
+
+  /** The splits without the private key, if those are different. */
+  viewOnlySplits?: string[]
+}
+
+const cases: SplitCase[] = [
   {
     pluginId: 'bitcoin',
     format: 'bip32',
@@ -73,11 +83,27 @@ const cases = [
     format: 'bip44',
     publicFormats: ['bip44'],
     splits: ['wallet:ecash']
+  },
+  {
+    pluginId: 'litecoin',
+    format: 'bip44',
+    publicFormats: ['bip44'],
+    splits: ['wallet:bitcoin']
+  },
+  {
+    // The two networks write their bip49 public keys differently:
+    pluginId: 'litecoin',
+    format: 'bip49',
+    publicFormats: ['bip49', 'bip84'],
+    splits: ['wallet:bitcoin'],
+    viewOnlySplits: []
   }
 ]
 
 describe('view-only wallets', function () {
-  for (const { pluginId, format, publicFormats, splits } of cases) {
+  for (const splitCase of cases) {
+    const { pluginId, format, publicFormats, splits } = splitCase
+    const { viewOnlySplits = splits } = splitCase
     it(`split like the full wallet: ${pluginId} ${format}`, async function () {
       const tools = await makeTools(pluginId)
       const type = `wallet:${pluginId}`
@@ -105,11 +131,18 @@ describe('view-only wallets', function () {
         publicKeys: publicKey
       }
       expect(await getSplits(privateKeys)).deep.equals(splits)
-      expect(await getSplits({ ...viewOnlyKeys, format })).deep.equals(splits)
-      expect(await getSplits(viewOnlyKeys)).deep.equals(splits)
+      expect(await getSplits({ ...viewOnlyKeys, format })).deep.equals(
+        viewOnlySplits
+      )
+      expect(await getSplits(viewOnlyKeys)).deep.equals(viewOnlySplits)
+
+      // The core adds this format to Bitcoin and Litecoin keys without one:
+      expect(await getSplits({ ...viewOnlyKeys, format: 'bip32' })).deep.equals(
+        viewOnlySplits
+      )
 
       // The public wallet info has the same key without the nesting:
-      expect(await getSplits(publicKey)).deep.equals(splits)
+      expect(await getSplits(publicKey)).deep.equals(viewOnlySplits)
     })
   }
 

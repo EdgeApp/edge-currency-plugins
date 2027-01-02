@@ -20,8 +20,8 @@ import {
 import { deriveXpubsFromKeys } from '../engine/utils'
 
 // Private key format are a strict subset of all currency formats
-type PrivateKeyFormat = ReturnType<typeof asPrivateKeyFormat>
-const asPrivateKeyFormat = asValue('bip32', 'bip44', 'bip49')
+export type PrivateKeyFormat = ReturnType<typeof asPrivateKeyFormat>
+export const asPrivateKeyFormat = asValue('bip32', 'bip44', 'bip49')
 // Default to bip32 always for legacy reasons
 const asOptionalPrivateKeyFormat = asOptional(asPrivateKeyFormat, 'bip32')
 
